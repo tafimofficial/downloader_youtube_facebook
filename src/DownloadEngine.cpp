@@ -741,10 +741,12 @@ private:
             auto nowTime = std::chrono::steady_clock::now();
             double speedElapsed = std::chrono::duration<double>(nowTime - lastSpeedTime).count();
             if (speedElapsed >= 0.5) {
-                double speed = (double)(currentDownloaded - lastSpeedDownloaded) / speedElapsed;
+                double speed = (currentDownloaded >= lastSpeedDownloaded) ? ((double)(currentDownloaded - lastSpeedDownloaded) / speedElapsed) : 0.0;
                 m_item->speedBytesPerSec = (m_item->speedBytesPerSec * 0.7) + (speed * 0.3);
                 if (m_item->speedBytesPerSec > 1.0 && m_item->totalBytes > currentDownloaded) {
                     m_item->timeLeftSec = (double)(m_item->totalBytes - currentDownloaded) / m_item->speedBytesPerSec;
+                } else {
+                    m_item->timeLeftSec = 0.0;
                 }
                 lastSpeedDownloaded = currentDownloaded;
                 lastSpeedTime = nowTime;
@@ -814,7 +816,7 @@ private:
             auto now = std::chrono::steady_clock::now();
             double elapsed = std::chrono::duration<double>(now - lastTime).count();
             if (elapsed >= 0.5) {
-                double speed = (double)(currentDownloaded - lastDownloaded) / elapsed;
+                double speed = (currentDownloaded >= lastDownloaded) ? ((double)(currentDownloaded - lastDownloaded) / elapsed) : 0.0;
                 m_item->speedBytesPerSec = (m_item->speedBytesPerSec * 0.7) + (speed * 0.3);
                 uint64_t totalCombined = m_item->GetCombinedTotalBytes();
                 if (m_item->speedBytesPerSec > 1.0 && totalCombined > currentDownloaded) {
@@ -1532,7 +1534,7 @@ private:
             } else if (m_isCanceled) {
                 m_item->status = DownloadStatus::Canceled;
                 if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Canceled);
-            } else if (ok && (finalDownloaded > 0 || m_item->downloadedBytes > 0)) {
+            } else if (ok && (totalLength > 0 ? (finalDownloaded >= totalLength) : (finalDownloaded > 0))) {
                 if (finalDownloaded > 0) m_item->downloadedBytes = finalDownloaded;
                 if (m_item->totalBytes == 0) m_item->totalBytes = m_item->downloadedBytes;
                 m_item->status = DownloadStatus::Complete;
@@ -1558,6 +1560,24 @@ private:
 
         // Multi-connection accelerated download
         bool isResuming = (m_item->resumeCapable && !m_item->connections.empty() && m_item->downloadedBytes > 0);
+        if (isResuming && totalLength > 0) {
+            // Validate that existing connections form a continuous, complete partition of [0, totalLength - 1]
+            bool validPartition = (m_item->connections.front().startByte == 0);
+            for (size_t i = 0; i < m_item->connections.size(); i++) {
+                if (i > 0 && m_item->connections[i].startByte != m_item->connections[i - 1].endByte + 1) {
+                    validPartition = false;
+                    break;
+                }
+            }
+            if (m_item->connections.back().endByte != totalLength - 1) {
+                validPartition = false;
+            }
+            if (!validPartition) {
+                // Stale or corrupted split state: reset cleanly so entire file is downloaded completely
+                isResuming = false;
+                m_item->downloadedBytes = 0;
+            }
+        }
         if (!isResuming) {
             m_item->connections.clear();
             uint64_t chunkSize = (numConns > 1 && totalLength > 0) ? (totalLength / numConns) : totalLength;
@@ -1624,9 +1644,8 @@ private:
                 m_workerThreads[i] = std::thread(&DownloadTask::WorkerThread, this, i, finalHost, finalPort, finalPath, finalFlags, fullFilePath);
             }
 
-            // Speed & progress monitor loop with Dynamic Segment Splitting
+            // Speed & progress monitor loop
             auto lastTime = std::chrono::steady_clock::now();
-            auto lastSplitTime = std::chrono::steady_clock::now();
             uint64_t lastDownloaded = 0;
 
             while (m_isRunning && !m_isPaused && !m_isCanceled) {
@@ -1646,7 +1665,7 @@ private:
                         allComplete = false;
                         const std::wstring& st = m_item->connections[i].status;
                         if (st == L"Connecting..." || st == L"Send GET..." || st == L"Receiving data..." ||
-                            st.find(L"Retrying") != std::wstring::npos || st.find(L"Split") != std::wstring::npos || st.find(L"Reconnecting") != std::wstring::npos) {
+                            st.find(L"Retrying") != std::wstring::npos || st.find(L"Reconnecting") != std::wstring::npos) {
                             anyWorkerRunning = true;
                         }
                     }
@@ -1657,7 +1676,7 @@ private:
                 auto now = std::chrono::steady_clock::now();
                 double elapsed = std::chrono::duration<double>(now - lastTime).count();
                 if (elapsed >= 0.5) {
-                    double speed = (double)(currentDownloaded - lastDownloaded) / elapsed;
+                    double speed = (currentDownloaded >= lastDownloaded) ? ((double)(currentDownloaded - lastDownloaded) / elapsed) : 0.0;
                     m_item->speedBytesPerSec = (m_item->speedBytesPerSec * 0.7) + (speed * 0.3); // Smoothed
                     if (m_item->speedBytesPerSec > 1.0 && m_item->totalBytes > currentDownloaded) {
                         m_item->timeLeftSec = (double)(m_item->totalBytes - currentDownloaded) / m_item->speedBytesPerSec;
@@ -1670,69 +1689,12 @@ private:
 
                 if (m_callback) m_callback->OnProgress(m_item->id);
 
-                // If all chunks completed, break
-                if (allComplete || (totalLength > 0 && currentDownloaded >= totalLength)) {
+                // If all chunks completed and full file received, break
+                if (allComplete && (totalLength == 0 || currentDownloaded >= totalLength)) {
                     if (m_item->totalBytes == 0 && currentDownloaded > 0) {
                         m_item->totalBytes = currentDownloaded;
                     }
                     break;
-                }
-
-                // Dynamic Segment Splitting: only for non-cloud safe URLs with 10s cooldown and min 32MB remaining
-                double sinceLastSplit = std::chrono::duration<double>(now - lastSplitTime).count();
-                if (sinceLastSplit >= 10.0 && supportsRanges && totalLength > 0 && !m_isPaused && !m_isCanceled && !IsCloudOrProtectedUrl(fetchUrl)) {
-                    int idleIdx = -1;
-                    for (size_t i = 0; i < m_item->connections.size(); i++) {
-                        uint64_t segLen = (m_item->connections[i].endByte >= m_item->connections[i].startByte) ?
-                            (m_item->connections[i].endByte - m_item->connections[i].startByte + 1) : 0;
-                        if (m_item->connections[i].status == L"Complete" || (segLen > 0 && m_item->connections[i].downloadedBytes >= segLen)) {
-                            idleIdx = (int)i;
-                            break;
-                        }
-                    }
-
-                    if (idleIdx != -1) {
-                        int largestIdx = -1;
-                        uint64_t maxRemaining = 0;
-                        for (size_t i = 0; i < m_item->connections.size(); i++) {
-                            if ((int)i == idleIdx) continue;
-                            if (m_item->connections[i].status == L"Receiving data...") {
-                                uint64_t curPos = m_item->connections[i].startByte + m_item->connections[i].downloadedBytes;
-                                if (m_item->connections[i].endByte > curPos) {
-                                    uint64_t rem = m_item->connections[i].endByte - curPos + 1;
-                                    if (rem > maxRemaining) {
-                                        maxRemaining = rem;
-                                        largestIdx = (int)i;
-                                    }
-                                }
-                            }
-                        }
-
-                        uint64_t minSplitBytes = (totalLength > 500ULL * 1024ULL * 1024ULL) ? (32ULL * 1024ULL * 1024ULL) : (4ULL * 1024ULL * 1024ULL);
-                        if (largestIdx != -1 && maxRemaining >= minSplitBytes) {
-                            uint64_t curPos = m_item->connections[largestIdx].startByte + m_item->connections[largestIdx].downloadedBytes;
-                            uint64_t half = maxRemaining / 2;
-                            uint64_t splitPos = curPos + half;
-                            uint64_t origEnd = m_item->connections[largestIdx].endByte;
-
-                            // Shorten largest worker's end
-                            m_item->connections[largestIdx].endByte = splitPos - 1;
-
-                            // Assign idle worker to second half
-                            m_item->connections[idleIdx].startByte = splitPos;
-                            m_item->connections[idleIdx].endByte = origEnd;
-                            m_item->connections[idleIdx].downloadedBytes = 0;
-                            m_item->connections[idleIdx].status = L"Connecting (Split)...";
-
-                            lastSplitTime = now;
-                            anyWorkerRunning = true;
-
-                            if (idleIdx < (int)m_workerThreads.size() && m_workerThreads[idleIdx].joinable()) {
-                                m_workerThreads[idleIdx].join();
-                            }
-                            m_workerThreads[idleIdx] = std::thread(&DownloadTask::WorkerThread, this, idleIdx, finalHost, finalPort, finalPath, finalFlags, fullFilePath);
-                        }
-                    }
                 }
 
                 if (!anyWorkerRunning) {
@@ -1758,7 +1720,7 @@ private:
                 }
             }
 
-            if (allSegmentsComplete || (totalLength > 0 && m_item->downloadedBytes >= totalLength)) {
+            if (allSegmentsComplete && (totalLength == 0 || m_item->downloadedBytes >= totalLength)) {
                 break; // 100% finished!
             }
 
@@ -1809,7 +1771,7 @@ private:
         } else if (m_isCanceled) {
             m_item->status = DownloadStatus::Canceled;
             if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Canceled);
-        } else if (allSegmentsComplete || (totalLength > 0 && finalDownloaded >= totalLength)) {
+        } else if (allSegmentsComplete && (totalLength == 0 || finalDownloaded >= totalLength)) {
             m_item->status = DownloadStatus::Complete;
             m_item->speedBytesPerSec = 0;
             m_item->timeLeftSec = 0;

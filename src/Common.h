@@ -74,6 +74,9 @@ inline std::wstring FormatFileSize(uint64_t bytes) {
 }
 
 inline std::wstring FormatSpeed(double bytesPerSec) {
+    if (bytesPerSec <= 0.0 || !std::isfinite(bytesPerSec) || bytesPerSec > 100.0 * 1024.0 * 1024.0 * 1024.0) {
+        return L"0 B/sec";
+    }
     wchar_t buf[64];
     if (bytesPerSec >= 1024.0 * 1024.0) {
         swprintf_s(buf, L"%.2f MB/sec", bytesPerSec / (1024.0 * 1024.0));
@@ -86,7 +89,7 @@ inline std::wstring FormatSpeed(double bytesPerSec) {
 }
 
 inline std::wstring FormatTimeLeft(double seconds) {
-    if (seconds < 0 || seconds > 86400 * 30) return L"--";
+    if (seconds <= 0.0 || !std::isfinite(seconds) || seconds > 86400 * 30) return L"--";
     int s = (int)seconds;
     int h = s / 3600;
     int m = (s % 3600) / 60;
