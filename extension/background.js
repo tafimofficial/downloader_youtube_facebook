@@ -9,7 +9,7 @@ const CATCH_EXTENSIONS = [
   '.exe', '.msi', '.apk', '.bin', '.deb', '.rpm', '.bat', '.cmd',
   // Media (Audio / Video)
   '.mp4', '.mkv', '.webm', '.avi', '.mov', '.flv', '.wmv', '.m4v', '.ogv', '.ts',
-  '.mp3', '.wav', '.flac', '.aac', '.ogg', '.m4a', '.wma',
+  '.mp3', '.wav', '.flac', '.aac', '.ogg', '.m4a', '.wma', '.opus', '.weba',
   // Documents
   '.pdf', '.epub', '.mobi', '.docx', '.xlsx', '.pptx',
   // Images / Disk
@@ -33,9 +33,27 @@ const CATCH_MIMES = [
   'video/quicktime',
   'video/x-msvideo',
   'audio/mpeg',
+  'audio/mp3',
+  'audio/mp4',
+  'audio/x-m4a',
+  'audio/aac',
+  'audio/ogg',
+  'audio/opus',
+  'audio/webm',
   'audio/x-wav',
+  'audio/wav',
   'audio/flac'
 ];
+
+let captureDownloadsEnabled = true;
+chrome.storage.local.get({ captureDownloads: true }, (res) => {
+  captureDownloadsEnabled = res.captureDownloads !== false;
+});
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === 'local' && changes.captureDownloads) {
+    captureDownloadsEnabled = changes.captureDownloads.newValue !== false;
+  }
+});
 
 async function getCookiesForUrl(targetUrl) {
   if (!targetUrl || targetUrl.startsWith('blob:') || targetUrl.startsWith('data:') || targetUrl.startsWith('filesystem:')) return '';
@@ -90,7 +108,7 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 
 // Primary Download Sniffer: onDeterminingFilename
 chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-  if (item.byExtensionId === chrome.runtime.id) {
+  if (!captureDownloadsEnabled || item.byExtensionId === chrome.runtime.id) {
     suggest();
     return;
   }
@@ -149,6 +167,7 @@ chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
 
 // Secondary Fallback: onCreated
 chrome.downloads.onCreated.addListener(async (item) => {
+  if (!captureDownloadsEnabled) return;
   if (!item.url || item.url.startsWith('blob:') || item.url.startsWith('data:') || item.url.startsWith('filesystem:')) return;
   if (item.byExtensionId === chrome.runtime.id) return;
 
@@ -172,34 +191,39 @@ chrome.downloads.onCreated.addListener(async (item) => {
 
 const recentDispatchedUrls = new Map();
 
-function sendDownloadToTafim(url, filename, pageUrl, userAgent, cookies, audioUrl, isDash, qualityHeight) {
+function sendDownloadToTafim(url, filename, pageUrl, userAgent, cookies, audioUrl, isDash, qualityHeight, audioOnly, audioFormat, audioBitrate) {
   if (!url) return Promise.resolve(false);
 
+  const isAudioOnly = !!audioOnly;
+  const dedupeKey = `${url}|${isAudioOnly ? 'audio:' + (audioFormat || 'mp3') + ':' + (audioBitrate || '320') : 'video:' + (qualityHeight || 0)}`;
   const now = Date.now();
-  if (recentDispatchedUrls.has(url)) {
-    if (now - recentDispatchedUrls.get(url) < 4000) {
-      console.log('[Tafim] Debouncing duplicate download dispatch for:', url);
+  if (recentDispatchedUrls.has(dedupeKey)) {
+    if (now - recentDispatchedUrls.get(dedupeKey) < 4000) {
+      console.log('[Tafim] Debouncing duplicate download dispatch for:', dedupeKey);
       return Promise.resolve(true);
     }
   }
-  recentDispatchedUrls.set(url, now);
+  recentDispatchedUrls.set(dedupeKey, now);
   if (recentDispatchedUrls.size > 100) {
     for (const [u, t] of recentDispatchedUrls.entries()) {
       if (now - t > 30000) recentDispatchedUrls.delete(u);
     }
   }
 
-  console.log('[Tafim] Sending to Tafim:', url, 'audio:', audioUrl, filename);
+  console.log('[Tafim] Sending to Tafim:', url, 'audio:', audioUrl, 'audioOnly:', isAudioOnly, audioFormat, filename);
 
   const payload = {
     url: url,
     audioUrl: audioUrl || '',
-    isDash: !!isDash || !!audioUrl,
+    isDash: !isAudioOnly && (!!isDash || !!audioUrl),
     filename: filename,
     pageUrl: pageUrl,
     userAgent: userAgent || navigator.userAgent,
     cookies: cookies || '',
-    qualityHeight: qualityHeight || 0
+    qualityHeight: isAudioOnly ? 0 : (qualityHeight || 0),
+    audioOnly: isAudioOnly,
+    audioFormat: audioFormat || 'mp3',
+    audioBitrate: audioBitrate || '320'
   };
 
   // 1. Send to local HTTP API (immediate dispatch to active Tafim.exe)
@@ -243,6 +267,7 @@ function sendHttpToTafim(payload) {
 // Media Sniffing Engine for Streaming Video & Audio (DASH support for YouTube, Facebook, etc.)
 const capturedMediaByTab = new Map(); // tabId -> Map(url -> mediaItem)
 const capturedAudioByTab = new Map(); // tabId -> { url, itag, mime, timestamp }
+const capturedAudioListByTab = new Map(); // tabId -> Map(key -> audioItem)
 
 function cleanStreamUrl(rawUrl) {
   try {
@@ -276,8 +301,10 @@ const ITAG_MAP = {
   '242': { container: 'WebM file', quality: 'quality 240p', height: 240, isDash: true },
   '160': { container: 'MP4 file', quality: 'quality 144p', height: 144, isDash: true },
   '278': { container: 'WebM file', quality: 'quality 144p', height: 144, isDash: true },
+  '139': { container: 'M4A Audio file', quality: 'quality 48k', isAudio: true },
   '140': { container: 'M4A Audio file', quality: 'quality 128k', isAudio: true },
   '141': { container: 'M4A Audio file', quality: 'quality 256k', isAudio: true },
+  '258': { container: 'M4A Audio file', quality: 'quality 384k', isAudio: true },
   '251': { container: 'WebM Audio file', quality: 'quality 160k', isAudio: true },
   '250': { container: 'WebM Audio file', quality: 'quality 70k', isAudio: true },
   '249': { container: 'WebM Audio file', quality: 'quality 50k', isAudio: true },
@@ -363,7 +390,15 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
   // 3. Generic video/audio content types
   else if (details.responseHeaders) {
     for (const h of details.responseHeaders) {
-      if (h.name.toLowerCase() === 'content-type') {
+      const hName = h.name.toLowerCase();
+      if (hName === 'content-length' && bytes === 0) {
+        const cl = parseInt(h.value, 10);
+        if (!isNaN(cl) && cl > 0) {
+          bytes = cl;
+          sizeStr = (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+        }
+      }
+      if (hName === 'content-type') {
         const ct = h.value.toLowerCase();
         if (ct.startsWith('video/') || ct.includes('application/dash+xml')) {
           isVideo = true;
@@ -371,11 +406,9 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
           mime = ct;
           container = ct.includes('webm') ? 'WebM file' : 'MP4 file';
           quality = 'quality Video Stream';
-          break;
         } else if (ct.startsWith('audio/')) {
           isAudio = true;
           mime = ct;
-          break;
         }
       }
     }
@@ -383,13 +416,86 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
 
   // Handle Audio Stream discovery
   if (isAudio) {
+    if (bytes > 0 && bytes < 12 * 1024) {
+      return;
+    }
+
     const streamUrl = cleanStreamUrl(url);
+    let audioContainer = 'M4A Audio';
+    let audioQuality = 'Audio Stream';
+    let audioExt = 'm4a';
+
+    if (itag && ITAG_MAP[itag] && ITAG_MAP[itag].isAudio) {
+      audioContainer = ITAG_MAP[itag].container.replace(' file', '');
+      audioQuality = ITAG_MAP[itag].quality;
+      audioExt = audioContainer.includes('WebM') ? 'opus' : 'm4a';
+    } else {
+      const mLower = (mime || '').toLowerCase();
+      const uLower = streamUrl.toLowerCase();
+      if (mLower.includes('mpeg') || mLower.includes('mp3') || uLower.includes('.mp3')) {
+        audioContainer = 'MP3 Audio';
+        audioQuality = 'MP3';
+        audioExt = 'mp3';
+      } else if (mLower.includes('webm') || mLower.includes('opus') || uLower.includes('.opus')) {
+        audioContainer = 'WebM Audio';
+        audioQuality = 'Opus';
+        audioExt = 'opus';
+      } else if (mLower.includes('ogg') || uLower.includes('.ogg')) {
+        audioContainer = 'OGG Audio';
+        audioQuality = 'Vorbis';
+        audioExt = 'ogg';
+      } else if (mLower.includes('wav') || uLower.includes('.wav')) {
+        audioContainer = 'WAV Audio';
+        audioQuality = 'Lossless';
+        audioExt = 'wav';
+      } else if (mLower.includes('flac') || uLower.includes('.flac')) {
+        audioContainer = 'FLAC Audio';
+        audioQuality = 'Lossless';
+        audioExt = 'flac';
+      } else if (mLower.includes('aac') || uLower.includes('.aac')) {
+        audioContainer = 'AAC Audio';
+        audioQuality = 'AAC';
+        audioExt = 'aac';
+      } else {
+        audioContainer = 'M4A Audio';
+        audioQuality = 'AAC';
+        audioExt = 'm4a';
+      }
+    }
+
     capturedAudioByTab.set(details.tabId, {
       url: streamUrl,
       itag: itag,
       mime: mime,
+      sizeStr: sizeStr,
+      bytes: bytes,
+      container: audioContainer,
+      quality: audioQuality,
+      ext: audioExt,
       timestamp: Date.now()
     });
+
+    if (!capturedAudioListByTab.has(details.tabId)) {
+      capturedAudioListByTab.set(details.tabId, new Map());
+    }
+    const tabAudios = capturedAudioListByTab.get(details.tabId);
+    const audioKey = itag ? ('itag:' + itag) : (audioContainer + '|' + streamUrl.split('?')[0]);
+    const audioItem = {
+      url: streamUrl,
+      isAudio: true,
+      itag: itag,
+      type: mime,
+      container: audioContainer,
+      quality: audioQuality,
+      ext: audioExt,
+      sizeStr: sizeStr,
+      bytes: bytes,
+      timestamp: Date.now()
+    };
+    const prevAudio = tabAudios.get(audioKey);
+    if (!prevAudio || bytes > (prevAudio.bytes || 0)) {
+      tabAudios.set(audioKey, audioItem);
+    }
 
     // Retroactively update any videos on this tab with the newly discovered audio stream!
     if (capturedMediaByTab.has(details.tabId)) {
@@ -404,7 +510,8 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
     chrome.tabs.sendMessage(details.tabId, {
       action: 'tafimAudioDiscovered',
       audioUrl: streamUrl,
-      itag: itag
+      itag: itag,
+      audioItem: audioItem
     }).catch(() => {});
   }
 
@@ -466,14 +573,18 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
 chrome.tabs.onRemoved.addListener((tabId) => {
   capturedMediaByTab.delete(tabId);
   capturedAudioByTab.delete(tabId);
+  capturedAudioListByTab.delete(tabId);
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  if (msg.action === 'getCapturedMedia' && sender.tab) {
-    const tabMedia = capturedMediaByTab.get(sender.tab.id);
+  if (msg.action === 'getCapturedMedia') {
+    const targetTabId = msg.tabId || sender.tab?.id;
+    const tabMedia = targetTabId ? capturedMediaByTab.get(targetTabId) : null;
     const list = tabMedia ? Array.from(tabMedia.values()) : [];
-    const curAudio = capturedAudioByTab.get(sender.tab.id);
-    sendResponse({ media: list, audio: curAudio ? curAudio.url : '' });
+    const curAudio = targetTabId ? capturedAudioByTab.get(targetTabId) : null;
+    const tabAudios = targetTabId ? capturedAudioListByTab.get(targetTabId) : null;
+    const audioItems = tabAudios ? Array.from(tabAudios.values()) : [];
+    sendResponse({ media: list, audio: curAudio ? curAudio.url : '', audioItems: audioItems });
     return true;
   }
   if (msg.action === 'triggerDownload') {
@@ -484,7 +595,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           cookies = await getCookiesForUrl(msg.url);
         } catch (_) {}
       }
-      const ok = await sendDownloadToTafim(msg.url, msg.filename, msg.pageUrl || sender.tab?.url || '', msg.userAgent || navigator.userAgent, cookies, msg.audioUrl, msg.isDash, msg.qualityHeight);
+      const ok = await sendDownloadToTafim(
+        msg.url, msg.filename, msg.pageUrl || sender.tab?.url || '',
+        msg.userAgent || navigator.userAgent, cookies,
+        msg.audioUrl, msg.isDash, msg.qualityHeight,
+        msg.audioOnly, msg.audioFormat, msg.audioBitrate
+      );
       sendResponse({ success: ok });
     })();
     return true;

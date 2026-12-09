@@ -33,7 +33,7 @@ private:
     void FilterListByCategory(const std::wstring& category);
     void OnResize(int width, int height);
 
-    void ShowAddUrlDialog();
+    void ShowAddUrlDialog(bool defaultAudioMode = false);
     void ShowOptionsDialog();
     void ShowSpeedLimiterDialog();
     void ShowChecksumDialog(HWND hParent, const std::wstring& filePath, const std::wstring& fileName);
@@ -41,7 +41,9 @@ private:
     void UpdateSpeedLimiterStatusBar();
     void OnAddUrlSubmitted(const std::wstring& url, const std::wstring& filename = L"", const std::wstring& customFolder = L"",
         const std::wstring& userAgent = L"", const std::wstring& cookies = L"", const std::wstring& referer = L"",
-        const std::wstring& audioUrl = L"", bool isDash = false, int qualityHeight = 0);
+        const std::wstring& audioUrl = L"", bool isDash = false, int qualityHeight = 0,
+        bool audioOnly = false, const std::wstring& audioFormat = L"mp3", const std::wstring& audioBitrate = L"320");
+    void OnExtractAudioSelected();
     void OnResumeSelected();
     void OnStopSelected();
     void OnStopAll();

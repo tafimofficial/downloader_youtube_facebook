@@ -5,20 +5,26 @@
   <title>Tafim IDM</title>
   <style>
     body {
-      width: 280px;
+      width: 320px;
       margin: 0;
-      padding: 16px;
+      padding: 14px;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       background: #f8fafc;
       color: #1e293b;
+      box-sizing: border-box;
     }
     .header {
       display: flex;
       align-items: center;
-      gap: 10px;
-      margin-bottom: 14px;
+      justify-content: space-between;
+      margin-bottom: 12px;
       border-bottom: 1px solid #e2e8f0;
       padding-bottom: 10px;
+    }
+    .header-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
     }
     .header h1 {
       font-size: 14px;
@@ -34,7 +40,7 @@
       border-radius: 12px;
       font-size: 11px;
       font-weight: 600;
-      margin-bottom: 14px;
+      margin-bottom: 10px;
     }
     .status-connected {
       background: #dcfce7;
@@ -54,20 +60,49 @@
       display: flex;
       justify-content: space-between;
       align-items: center;
-      padding: 8px 0;
-      font-size: 13px;
+      padding: 7px 0;
+      font-size: 12.5px;
       border-bottom: 1px solid #f1f5f9;
+    }
+    .audio-card {
+      margin-top: 12px;
+      padding: 10px;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+    }
+    .audio-card-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: #4f46e5;
+      margin: 0 0 8px 0;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+    .audio-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+    .select-fmt {
+      padding: 6px 8px;
+      border: 1px solid #cbd5e1;
+      border-radius: 6px;
+      font-size: 12px;
+      background: #f8fafc;
+      color: #0f172a;
     }
     .btn {
       display: block;
       width: 100%;
-      padding: 8px 0;
-      margin-top: 14px;
+      padding: 7px 10px;
       background: #1e90ff;
       color: #ffffff;
       border: none;
       border-radius: 6px;
-      font-size: 13px;
+      font-size: 12.5px;
       font-weight: 600;
       cursor: pointer;
       text-align: center;
@@ -76,19 +111,78 @@
     .btn:hover {
       background: #0077e6;
     }
+    .btn-audio {
+      background: #7c3aed;
+      flex: 1;
+    }
+    .btn-audio:hover {
+      background: #6d28d9;
+    }
+    .btn-audio:disabled {
+      background: #cbd5e1;
+      cursor: not-allowed;
+    }
+    .streams-list {
+      margin-top: 8px;
+      max-height: 130px;
+      overflow-y: auto;
+    }
+    .stream-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 5px 6px;
+      margin-top: 4px;
+      background: #f8fafc;
+      border: 1px solid #e2e8f0;
+      border-radius: 5px;
+      font-size: 11px;
+    }
+    .stream-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      color: #334155;
+    }
+    .stream-dl-btn {
+      padding: 3px 8px;
+      border: none;
+      border-radius: 4px;
+      background: #0ea5e9;
+      color: #fff;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .stream-dl-btn.is-audio {
+      background: #7c3aed;
+    }
+    .feedback-msg {
+      margin-top: 7px;
+      font-size: 11px;
+      min-height: 15px;
+      color: #475569;
+    }
+    .btn-test {
+      margin-top: 10px;
+    }
   </style>
 </head>
 <body>
   <div class="header">
-    <svg width="22" height="22" viewBox="0 0 24 24" fill="#1e90ff">
-      <path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/>
-    </svg>
-    <h1>Tafim IDM Integration</h1>
+    <div class="header-left">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="#1e90ff">
+        <path d="M19.35 10.04C18.67 6.59 15.64 4 12 4 9.11 4 6.6 5.64 5.35 8.04 2.34 8.36 0 10.91 0 14c0 3.31 2.69 6 6 6h13c2.76 0 5-2.24 5-5 0-2.64-2.05-4.78-4.65-4.96zM17 13l-5 5-5-5h3V9h4v4h3z"/>
+      </svg>
+      <h1>Tafim IDM Integration</h1>
+    </div>
   </div>
 
   <div id="status" class="status-badge status-connected">
     <span class="dot"></span>
-    <span id="status-text">Connected to Tafim</span>
+    <span id="status-text">Checking Tafim...</span>
   </div>
 
   <div class="setting-item">
@@ -97,11 +191,28 @@
   </div>
 
   <div class="setting-item">
-    <span>Show Video Panel</span>
+    <span>Show Video / Audio Panel</span>
     <input type="checkbox" id="chkVideo" checked>
   </div>
 
-  <button class="btn" id="btnTest">Test Connection</button>
+  <div class="audio-card">
+    <div class="audio-card-title">♪ Audio Downloader (Current Tab)</div>
+    <div class="audio-row">
+      <select id="selAudioFmt" class="select-fmt">
+        <option value="mp3">MP3 (320k)</option>
+        <option value="m4a">M4A (AAC)</option>
+        <option value="wav">WAV</option>
+        <option value="flac">FLAC</option>
+        <option value="ogg">OGG</option>
+        <option value="opus">Opus</option>
+      </select>
+      <button class="btn btn-audio" id="btnDownloadPageAudio">Download Audio</button>
+    </div>
+    <div id="streamsList" class="streams-list"></div>
+    <div id="popupFeedback" class="feedback-msg"></div>
+  </div>
+
+  <button class="btn btn-test" id="btnTest">Test Connection</button>
 
   <script src="popup.js"></script>
 </body>

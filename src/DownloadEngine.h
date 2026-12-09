@@ -20,7 +20,10 @@ public:
 
     int AddDownload(const std::wstring& url, const std::wstring& saveFolder, const std::wstring& customFilename = L"", const std::wstring& category = L"Programs",
         const std::wstring& userAgent = L"", const std::wstring& cookies = L"", const std::wstring& referer = L"",
-        const std::wstring& audioUrl = L"", bool isDash = false, int qualityHeight = 0);
+        const std::wstring& audioUrl = L"", bool isDash = false, int qualityHeight = 0,
+        bool audioOnly = false, const std::wstring& audioFormat = L"mp3", const std::wstring& audioBitrate = L"320");
+    int AddLocalAudioExtraction(const std::wstring& sourceFilePath, const std::wstring& saveFolder,
+        const std::wstring& audioFormat = L"mp3", const std::wstring& audioBitrate = L"320");
     bool StartDownload(int downloadId);
     bool PauseDownload(int downloadId);
     bool ResumeDownload(int downloadId);

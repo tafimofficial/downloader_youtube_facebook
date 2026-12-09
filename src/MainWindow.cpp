@@ -13,6 +13,9 @@ struct ExtDownloadData {
     std::wstring userAgent;
     std::wstring cookies;
     int qualityHeight = 0;
+    bool audioOnly = false;
+    std::wstring audioFormat = L"mp3";
+    std::wstring audioBitrate = L"320";
 };
 
 using namespace Gdiplus;
@@ -20,7 +23,7 @@ using namespace Gdiplus;
 // Helper to draw clean IDM-style icons into ImageList with magenta transparency mask
 static HIMAGELIST CreateIDMToolbarImageList() {
     const int iconSize = 32;
-    const int numIcons = 12;
+    const int numIcons = 13;
 
     HIMAGELIST hList = ImageList_Create(iconSize, iconSize, ILC_COLOR32, numIcons, 0);
 
@@ -144,6 +147,25 @@ static HIMAGELIST CreateIDMToolbarImageList() {
             g.DrawLine(&pBorder, 29, 7, 16, 17);
             SolidBrush bStamp(Color(255, 255, 60, 60));
             g.FillEllipse(&bStamp, 12, 11, 7, 7);
+            break;
+        }
+        case 12: { // Add Audio (Glossy music note with download arrow)
+            SolidBrush bBadge(Color(255, 125, 60, 210));
+            g.FillEllipse(&bBadge, 2, 2, 24, 24);
+            Pen pRim(Color(255, 75, 25, 145), 1.5f);
+            g.DrawEllipse(&pRim, 2, 2, 24, 24);
+            SolidBrush bNote(Color(255, 255, 255, 255));
+            g.FillEllipse(&bNote, 7, 16, 6, 5);
+            g.FillEllipse(&bNote, 15, 14, 6, 5);
+            Pen pStem(Color(255, 255, 255, 255), 2.0f);
+            g.DrawLine(&pStem, 12, 18, 12, 8);
+            g.DrawLine(&pStem, 20, 16, 20, 6);
+            Pen pBeam(Color(255, 255, 255, 255), 2.5f);
+            g.DrawLine(&pBeam, 12, 8, 21, 6);
+            SolidBrush bDown(Color(255, 40, 210, 90));
+            Point arrow[3] = { Point(19, 24), Point(29, 24), Point(24, 30) };
+            g.FillPolygon(&bDown, arrow, 3);
+            g.FillRectangle(&bDown, 22, 18, 4, 6);
             break;
         }
         }
@@ -357,6 +379,7 @@ void MainWindow::ShowContextMenuTray(POINT pt) {
     HMENU hMenu = CreatePopupMenu();
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_OPEN, L"&Open Tafim");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_ADD_URL, L"&Add new download...");
+    AppendMenuW(hMenu, MF_STRING, ID_TRAY_ADD_AUDIO, L"Download &Audio (MP3/M4A)...");
     AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_PAUSE_ALL, L"&Pause all");
     AppendMenuW(hMenu, MF_STRING, ID_TRAY_RESUME_ALL, L"&Resume all");
@@ -543,7 +566,11 @@ void MainWindow::HttpServerLoop() {
                     std::string uaStr = extractJsonVal("userAgent");
                     std::string cookiesStr = extractJsonVal("cookies");
                     std::string qhStr = extractJsonVal("qualityHeight");
+                    std::string audioOnlyStr = extractJsonVal("audioOnly");
+                    std::string audioFmtStr = extractJsonVal("audioFormat");
+                    std::string audioBrStr = extractJsonVal("audioBitrate");
                     int qhVal = !qhStr.empty() ? atoi(qhStr.c_str()) : 0;
+                    bool isAudioOnly = (audioOnlyStr == "true" || audioOnlyStr == "1");
 
                     if (!urlStr.empty()) {
                         auto toWStr = [](const std::string& str) -> std::wstring {
@@ -558,12 +585,15 @@ void MainWindow::HttpServerLoop() {
                         ExtDownloadData* pData = new ExtDownloadData();
                         pData->url = toWStr(urlStr);
                         pData->audioUrl = toWStr(audioUrlStr);
-                        pData->isDash = (isDashStr == "true" || !audioUrlStr.empty());
+                        pData->isDash = !isAudioOnly && (isDashStr == "true" || !audioUrlStr.empty());
                         pData->filename = toWStr(fnStr);
                         pData->pageUrl = toWStr(pageUrlStr);
                         pData->userAgent = toWStr(uaStr);
                         pData->cookies = toWStr(cookiesStr);
                         pData->qualityHeight = qhVal;
+                        pData->audioOnly = isAudioOnly;
+                        pData->audioFormat = !audioFmtStr.empty() ? toWStr(audioFmtStr) : L"mp3";
+                        pData->audioBitrate = !audioBrStr.empty() ? toWStr(audioBrStr) : L"320";
 
                         PostMessage(m_hWnd, WM_APP_EXT_DOWNLOAD, (WPARAM)pData, 0);
                     }
@@ -596,6 +626,7 @@ void MainWindow::CreateMenus() {
     // 1. Tasks Menu
     HMENU hTasks = CreatePopupMenu();
     AppendMenuW(hTasks, MF_STRING, ID_MENU_TASKS_ADD_URL, L"&Add new download...\tCtrl+N");
+    AppendMenuW(hTasks, MF_STRING, ID_MENU_TASKS_ADD_AUDIO, L"Download &Audio (MP3/M4A)...\tCtrl+M");
     AppendMenuW(hTasks, MF_STRING, ID_MENU_TASKS_BATCH, L"&Batch download...");
     AppendMenuW(hTasks, MF_STRING, ID_MENU_TASKS_GRABBER, L"Run &Site Grabber");
     AppendMenuW(hTasks, MF_SEPARATOR, 0, NULL);
@@ -607,6 +638,7 @@ void MainWindow::CreateMenus() {
     AppendMenuW(hFile, MF_STRING, ID_MENU_FILE_STOP, L"&Stop download");
     AppendMenuW(hFile, MF_STRING, ID_MENU_FILE_RESUME, L"&Resume download");
     AppendMenuW(hFile, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(hFile, MF_STRING, ID_MENU_EXTRACT_AUDIO, L"Extract &Audio (MP3)...");
     AppendMenuW(hFile, MF_STRING, ID_MENU_CALCULATE_HASH, L"Calculate &Checksum (MD5/SHA256)...");
     AppendMenuW(hFile, MF_SEPARATOR, 0, NULL);
     AppendMenuW(hFile, MF_STRING, ID_MENU_FILE_DELETE, L"&Delete\tDel");
@@ -663,7 +695,7 @@ void MainWindow::CreateToolbar() {
 
     SendMessage(m_hToolbar, TB_BUTTONSTRUCTSIZE, (WPARAM)sizeof(TBBUTTON), 0);
     SendMessage(m_hToolbar, TB_SETBITMAPSIZE, 0, MAKELPARAM(32, 32));
-    SendMessage(m_hToolbar, TB_SETBUTTONSIZE, 0, MAKELPARAM(68, 54));
+    SendMessage(m_hToolbar, TB_SETBUTTONSIZE, 0, MAKELPARAM(64, 54));
 
     HIMAGELIST hImageList = CreateIDMToolbarImageList();
     SendMessage(m_hToolbar, TB_SETIMAGELIST, 0, (LPARAM)hImageList);
@@ -680,23 +712,25 @@ void MainWindow::CreateToolbar() {
         L"Start Queue\0"
         L"Stop Queue\0"
         L"Grabber\0"
-        L"Tell a Friend\0\0";
+        L"Tell a Friend\0"
+        L"Add Audio\0\0";
     int strBase = (int)SendMessage(m_hToolbar, TB_ADDSTRINGW, 0, (LPARAM)btnStrings);
 
     TBBUTTON tbButtons[] = {
-        { 0, ID_TOOLBAR_ADD_URL,     TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 0) },
-        { 1, ID_TOOLBAR_RESUME,      TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 1) },
-        { 2, ID_TOOLBAR_STOP,        TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 2) },
-        { 3, ID_TOOLBAR_STOP_ALL,    TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 3) },
-        { 4, ID_TOOLBAR_DELETE,      TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 4) },
-        { 5, ID_TOOLBAR_DELETE_COMP, TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 5) },
-        { 0, 0,                      0,               BTNS_SEP,    {0}, 0, 0 },
-        { 6, ID_TOOLBAR_OPTIONS,     TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 6) },
-        { 7, ID_TOOLBAR_SCHEDULER,   TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 7) },
-        { 8, ID_TOOLBAR_START_QUEUE, TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 8) },
-        { 9, ID_TOOLBAR_STOP_QUEUE,  TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 9) },
-        { 10, ID_TOOLBAR_GRABBER,    TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 10) },
-        { 11, ID_TOOLBAR_TELL_FRIEND,TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 11) }
+        { 0,  ID_TOOLBAR_ADD_URL,     TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 0) },
+        { 12, ID_TOOLBAR_ADD_AUDIO,   TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 12) },
+        { 1,  ID_TOOLBAR_RESUME,      TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 1) },
+        { 2,  ID_TOOLBAR_STOP,        TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 2) },
+        { 3,  ID_TOOLBAR_STOP_ALL,    TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 3) },
+        { 4,  ID_TOOLBAR_DELETE,      TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 4) },
+        { 5,  ID_TOOLBAR_DELETE_COMP, TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 5) },
+        { 0,  0,                      0,               BTNS_SEP,    {0}, 0, 0 },
+        { 6,  ID_TOOLBAR_OPTIONS,     TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 6) },
+        { 7,  ID_TOOLBAR_SCHEDULER,   TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 7) },
+        { 8,  ID_TOOLBAR_START_QUEUE, TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 8) },
+        { 9,  ID_TOOLBAR_STOP_QUEUE,  TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 9) },
+        { 10, ID_TOOLBAR_GRABBER,     TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 10) },
+        { 11, ID_TOOLBAR_TELL_FRIEND, TBSTATE_ENABLED, BTNS_BUTTON, {0}, 0, (INT_PTR)(strBase + 11) }
     };
 
     SendMessage(m_hToolbar, TB_ADDBUTTONS, (WPARAM)(sizeof(tbButtons) / sizeof(TBBUTTON)), (LPARAM)&tbButtons);
@@ -853,10 +887,8 @@ void MainWindow::RefreshListView() {
                 ListView_SetItemText(m_hListView, row, 2, (LPWSTR)sizeStr.c_str());
             }
 
-            std::wstring stStr = StatusToString(item->status, item->isMerging, item->description);
-            if (item->isMerging) {
-                stStr = L"Merging audio and video (DASH)...";
-            } else if (item->status == DownloadStatus::Downloading) {
+            std::wstring stStr = StatusToString(item->status, item->isMerging, item->description, item->muxStatus);
+            if (!item->isMerging && item->status == DownloadStatus::Downloading) {
                 wchar_t buf[64];
                 swprintf_s(buf, L"%.1f %%", item->GetPercent());
                 stStr = buf;
@@ -909,11 +941,11 @@ void MainWindow::RefreshListView() {
 
         ListView_SetItemText(m_hListView, row, 1, (LPWSTR)L"");
 
-        std::wstring sizeStr = (item->totalBytes > 0) ? FormatFileSize(item->totalBytes) : L"0 Bytes";
+        std::wstring sizeStr = (item->GetCombinedTotalBytes() > 0) ? FormatFileSize(item->GetCombinedTotalBytes()) : L"0 Bytes";
         ListView_SetItemText(m_hListView, row, 2, (LPWSTR)sizeStr.c_str());
 
-        std::wstring stStr = StatusToString(item->status, item->isMerging, item->description);
-        if (item->status == DownloadStatus::Downloading) {
+        std::wstring stStr = StatusToString(item->status, item->isMerging, item->description, item->muxStatus);
+        if (!item->isMerging && item->status == DownloadStatus::Downloading) {
             wchar_t buf[64];
             swprintf_s(buf, L"%.1f %%", item->GetPercent());
             stStr = buf;
@@ -1351,22 +1383,59 @@ void MainWindow::ShowOptionsDialog() {
     SetForegroundWindow(m_hWnd);
 }
 
-void MainWindow::ShowAddUrlDialog() {
+void MainWindow::ShowAddUrlDialog(bool defaultAudioMode) {
     bool dialogDone = false;
+    bool confirmed = false;
     std::wstring enteredUrl;
     std::wstring enteredFolder = m_defaultDownloadDir;
+    bool audioOnly = defaultAudioMode;
+    std::wstring audioFormat = L"mp3";
+    std::wstring audioBitrate = L"320";
     HWND hEdit = NULL;
     HWND hEditPath = NULL;
+    HWND hChkAudio = NULL;
+    HWND hCmbFmt = NULL;
+    HWND hCmbBitrate = NULL;
+
+    struct AudioFmtOpt { const wchar_t* label; const wchar_t* fmt; };
+    const AudioFmtOpt fmtOpts[] = {
+        { L"MP3 (.mp3) - Universal",      L"mp3" },
+        { L"M4A (.m4a) - AAC High Eff.",  L"m4a" },
+        { L"WAV (.wav) - Lossless PCM",   L"wav" },
+        { L"FLAC (.flac) - Lossless",     L"flac" },
+        { L"OGG (.ogg) - Vorbis",         L"ogg" },
+        { L"Opus (.opus) - High Eff.",    L"opus" },
+        { L"AAC (.aac) - Raw AAC",        L"aac" }
+    };
+    struct AudioBrOpt { const wchar_t* label; const wchar_t* bitrate; };
+    const AudioBrOpt brOpts[] = {
+        { L"320 kbps (Best)",     L"320" },
+        { L"192 kbps (High)",     L"192" },
+        { L"128 kbps (Standard)", L"128" }
+    };
+
+    auto syncAudioCtrls = [&]() {
+        BOOL en = hChkAudio && (SendMessage(hChkAudio, BM_GETCHECK, 0, 0) == BST_CHECKED);
+        if (hCmbFmt) EnableWindow(hCmbFmt, en);
+        if (hCmbBitrate) {
+            int fIdx = (int)SendMessage(hCmbFmt, CB_GETCURSEL, 0, 0);
+            bool isLossless = (fIdx == 2 || fIdx == 3);
+            EnableWindow(hCmbBitrate, en && !isLossless);
+        }
+    };
 
     std::function<void(HWND, UINT, WPARAM, LPARAM)> dlgHandler = [&](HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (msg == WM_COMMAND) {
             int cmd = LOWORD(wParam);
+            int code = HIWORD(wParam);
             if (cmd == 1004) {
                 std::wstring picked;
                 if (PickFolder(hDlg, enteredFolder, picked)) {
                     enteredFolder = picked;
                     if (hEditPath) SetWindowTextW(hEditPath, picked.c_str());
                 }
+            } else if (cmd == 1005 || (cmd == 1006 && code == CBN_SELCHANGE)) {
+                syncAudioCtrls();
             } else if (cmd == IDOK) {
                 if (hEdit) {
                     wchar_t buf[2048] = { 0 };
@@ -1378,6 +1447,20 @@ void MainWindow::ShowAddUrlDialog() {
                     GetWindowTextW(hEditPath, pBuf, MAX_PATH);
                     enteredFolder = pBuf;
                 }
+                audioOnly = hChkAudio ? (SendMessage(hChkAudio, BM_GETCHECK, 0, 0) == BST_CHECKED) : false;
+                if (hCmbFmt) {
+                    int fIdx = (int)SendMessage(hCmbFmt, CB_GETCURSEL, 0, 0);
+                    if (fIdx >= 0 && fIdx < (int)(sizeof(fmtOpts) / sizeof(fmtOpts[0]))) {
+                        audioFormat = fmtOpts[fIdx].fmt;
+                    }
+                }
+                if (hCmbBitrate) {
+                    int bIdx = (int)SendMessage(hCmbBitrate, CB_GETCURSEL, 0, 0);
+                    if (bIdx >= 0 && bIdx < (int)(sizeof(brOpts) / sizeof(brOpts[0]))) {
+                        audioBitrate = brOpts[bIdx].bitrate;
+                    }
+                }
+                confirmed = true;
                 dialogDone = true;
                 PostMessage(hDlg, WM_NULL, 0, 0);
             } else if (cmd == IDCANCEL) {
@@ -1390,11 +1473,15 @@ void MainWindow::ShowAddUrlDialog() {
         }
     };
 
+    const wchar_t* dlgTitle = defaultAudioMode
+        ? L"Audio Downloader - Download MP3 / M4A / Audio"
+        : L"Enter new address to download";
+
     HWND hDlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
-        L"TafimModalDialog", L"Enter new address to download",
+        L"TafimModalDialog", dlgTitle,
         WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-        0, 0, 530, 210,
+        0, 0, 530, 290,
         m_hWnd, NULL, m_hInstance, &dlgHandler
     );
 
@@ -1403,7 +1490,7 @@ void MainWindow::ShowAddUrlDialog() {
     GetWindowRect(hDlg, &rcDlg);
     int x = rcOwner.left + (rcOwner.right - rcOwner.left - (rcDlg.right - rcDlg.left)) / 2;
     int y = rcOwner.top + (rcOwner.bottom - rcOwner.top - (rcDlg.bottom - rcDlg.top)) / 2;
-    SetWindowPos(hDlg, NULL, x, y, 530, 210, SWP_NOZORDER);
+    SetWindowPos(hDlg, NULL, x, y, 530, 290, SWP_NOZORDER);
 
     // 1. Address Row
     HWND hLbl = CreateWindowExW(0, L"STATIC", L"Address:", WS_CHILD | WS_VISIBLE, 15, 20, 65, 20, hDlg, NULL, m_hInstance, NULL);
@@ -1427,6 +1514,42 @@ void MainWindow::ShowAddUrlDialog() {
         410, 56, 85, 24, hDlg, (HMENU)1004, m_hInstance, NULL);
     SendMessage(hBtnBrowse, WM_SETFONT, (WPARAM)m_hFont, TRUE);
 
+    // 3. Audio Downloader Options Group
+    HWND hGrpAudio = CreateWindowExW(0, L"BUTTON", L"Audio Downloader (YouTube / Facebook / Music / Video URL)",
+        WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
+        15, 94, 480, 102, hDlg, NULL, m_hInstance, NULL);
+    SendMessage(hGrpAudio, WM_SETFONT, (WPARAM)m_hFont, TRUE);
+
+    hChkAudio = CreateWindowExW(0, L"BUTTON", L"Download as Audio Only (Extract / Convert Audio)",
+        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX,
+        30, 118, 440, 20, hDlg, (HMENU)1005, m_hInstance, NULL);
+    SendMessage(hChkAudio, WM_SETFONT, (WPARAM)m_hFont, TRUE);
+    SendMessage(hChkAudio, BM_SETCHECK, defaultAudioMode ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    HWND hLblFmt = CreateWindowExW(0, L"STATIC", L"Format:", WS_CHILD | WS_VISIBLE, 30, 152, 50, 20, hDlg, NULL, m_hInstance, NULL);
+    SendMessage(hLblFmt, WM_SETFONT, (WPARAM)m_hFont, TRUE);
+
+    hCmbFmt = CreateWindowExW(0, WC_COMBOBOX, L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        85, 149, 175, 180, hDlg, (HMENU)1006, m_hInstance, NULL);
+    SendMessage(hCmbFmt, WM_SETFONT, (WPARAM)m_hFont, TRUE);
+    for (const auto& opt : fmtOpts) {
+        SendMessageW(hCmbFmt, CB_ADDSTRING, 0, (LPARAM)opt.label);
+    }
+    SendMessage(hCmbFmt, CB_SETCURSEL, 0, 0);
+
+    HWND hLblBr = CreateWindowExW(0, L"STATIC", L"Quality:", WS_CHILD | WS_VISIBLE, 275, 152, 50, 20, hDlg, NULL, m_hInstance, NULL);
+    SendMessage(hLblBr, WM_SETFONT, (WPARAM)m_hFont, TRUE);
+
+    hCmbBitrate = CreateWindowExW(0, WC_COMBOBOX, L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
+        330, 149, 150, 140, hDlg, (HMENU)1007, m_hInstance, NULL);
+    SendMessage(hCmbBitrate, WM_SETFONT, (WPARAM)m_hFont, TRUE);
+    for (const auto& opt : brOpts) {
+        SendMessageW(hCmbBitrate, CB_ADDSTRING, 0, (LPARAM)opt.label);
+    }
+    SendMessage(hCmbBitrate, CB_SETCURSEL, 0, 0);
+
+    syncAudioCtrls();
+
     if (OpenClipboard(m_hWnd)) {
         HANDLE hData = GetClipboardData(CF_UNICODETEXT);
         if (hData) {
@@ -1439,12 +1562,12 @@ void MainWindow::ShowAddUrlDialog() {
         CloseClipboard();
     }
 
-    HWND hBtnOk = CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-        305, 115, 90, 26, hDlg, (HMENU)IDOK, m_hInstance, NULL);
+    HWND hBtnOk = CreateWindowExW(0, L"BUTTON", defaultAudioMode ? L"Download Audio" : L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
+        285, 212, 110, 26, hDlg, (HMENU)IDOK, m_hInstance, NULL);
     SendMessage(hBtnOk, WM_SETFONT, (WPARAM)m_hFont, TRUE);
 
     HWND hBtnCancel = CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-        405, 115, 90, 26, hDlg, (HMENU)IDCANCEL, m_hInstance, NULL);
+        405, 212, 90, 26, hDlg, (HMENU)IDCANCEL, m_hInstance, NULL);
     SendMessage(hBtnCancel, WM_SETFONT, (WPARAM)m_hFont, TRUE);
 
     EnableWindow(m_hWnd, FALSE);
@@ -1469,19 +1592,23 @@ void MainWindow::ShowAddUrlDialog() {
     DestroyWindow(hDlg);
     SetForegroundWindow(m_hWnd);
 
-    if (!enteredUrl.empty()) {
-        OnAddUrlSubmitted(enteredUrl, L"", enteredFolder);
+    if (confirmed && !enteredUrl.empty()) {
+        OnAddUrlSubmitted(enteredUrl, L"", enteredFolder, L"", L"", L"", L"", false, 0, audioOnly, audioFormat, audioBitrate);
     }
 }
 
 void MainWindow::OnAddUrlSubmitted(const std::wstring& url, const std::wstring& filename, const std::wstring& customFolder,
     const std::wstring& userAgent, const std::wstring& cookies, const std::wstring& referer,
-    const std::wstring& audioUrl, bool isDash, int qualityHeight) {
+    const std::wstring& audioUrl, bool isDash, int qualityHeight,
+    bool audioOnly, const std::wstring& audioFormat, const std::wstring& audioBitrate) {
 
     // Prevent duplicate downloads from running concurrently and consuming extra disk space
     auto allItems = m_engine->GetAllItems();
     for (auto& existing : allItems) {
         if (existing && existing->url == url &&
+            existing->audioOnly == audioOnly &&
+            (!audioOnly || existing->audioFormat == audioFormat) &&
+            existing->qualityHeight == qualityHeight &&
             (existing->status == DownloadStatus::Downloading || existing->status == DownloadStatus::Connecting)) {
             OpenDownloadPopup(existing);
             return;
@@ -1499,13 +1626,39 @@ void MainWindow::OnAddUrlSubmitted(const std::wstring& url, const std::wstring& 
         }
     }
 
-    std::wstring cat = (isDash || !audioUrl.empty() || url.find(L"video") != std::wstring::npos) ? L"Video" : L"Programs";
-    int id = m_engine->AddDownload(url, downFolder, filename, cat, userAgent, cookies, referer, audioUrl, isDash, qualityHeight);
+    std::wstring cat = audioOnly ? L"Music" : ((isDash || !audioUrl.empty() || url.find(L"video") != std::wstring::npos) ? L"Video" : L"Programs");
+    int id = m_engine->AddDownload(url, downFolder, filename, cat, userAgent, cookies, referer, audioUrl, isDash, qualityHeight, audioOnly, audioFormat, audioBitrate);
     auto item = m_engine->GetItem(id);
 
     RefreshListView();
     m_engine->StartDownload(id);
     OpenDownloadPopup(item);
+}
+
+void MainWindow::OnExtractAudioSelected() {
+    int sel = ListView_GetNextItem(m_hListView, -1, LVNI_SELECTED);
+    if (sel == -1) return;
+
+    LVITEM lvi = { 0 };
+    lvi.iItem = sel;
+    lvi.mask = LVIF_PARAM;
+    if (!ListView_GetItem(m_hListView, &lvi)) return;
+
+    auto item = m_engine->GetItem((int)lvi.lParam);
+    if (!item) return;
+
+    wchar_t fullPath[MAX_PATH];
+    PathCombineW(fullPath, item->savePath.c_str(), item->fileName.c_str());
+    if (GetFileAttributesW(fullPath) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(m_hWnd, L"Source file does not exist on disk yet. Wait for the download to complete first.", L"Extract Audio", MB_OK | MB_ICONWARNING);
+        return;
+    }
+
+    int newId = m_engine->AddLocalAudioExtraction(fullPath, item->savePath, L"mp3", L"320");
+    auto newItem = m_engine->GetItem(newId);
+    RefreshListView();
+    m_engine->StartDownload(newId);
+    OpenDownloadPopup(newItem);
 }
 
 void MainWindow::OnResumeSelected() {
@@ -1833,13 +1986,21 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
                         // Check if URL looks downloadable
                         std::wstring lower = url;
                         std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
-                        bool isDl = (lower.find(L".zip") != std::wstring::npos || lower.find(L".rar") != std::wstring::npos ||
+                        bool isAudioLink = (lower.find(L".mp3") != std::wstring::npos || lower.find(L".m4a") != std::wstring::npos ||
+                                            lower.find(L".wav") != std::wstring::npos || lower.find(L".flac") != std::wstring::npos ||
+                                            lower.find(L".aac") != std::wstring::npos || lower.find(L".ogg") != std::wstring::npos ||
+                                            lower.find(L".opus") != std::wstring::npos || lower.find(L".wma") != std::wstring::npos ||
+                                            lower.find(L"soundcloud.com/") != std::wstring::npos || lower.find(L"music.youtube.com/") != std::wstring::npos ||
+                                            lower.find(L"bandcamp.com/") != std::wstring::npos || lower.find(L"mixcloud.com/") != std::wstring::npos);
+
+                        bool isDl = isAudioLink ||
+                                    (lower.find(L".zip") != std::wstring::npos || lower.find(L".rar") != std::wstring::npos ||
                                      lower.find(L".7z") != std::wstring::npos || lower.find(L".tar") != std::wstring::npos ||
                                      lower.find(L".gz") != std::wstring::npos || lower.find(L".iso") != std::wstring::npos ||
                                      lower.find(L".exe") != std::wstring::npos || lower.find(L".msi") != std::wstring::npos ||
                                      lower.find(L".apk") != std::wstring::npos || lower.find(L".mp4") != std::wstring::npos ||
-                                     lower.find(L".mkv") != std::wstring::npos || lower.find(L".mp3") != std::wstring::npos ||
-                                     lower.find(L".pdf") != std::wstring::npos || lower.find(L"/releases/download/") != std::wstring::npos ||
+                                     lower.find(L".mkv") != std::wstring::npos || lower.find(L".pdf") != std::wstring::npos ||
+                                     lower.find(L"/releases/download/") != std::wstring::npos ||
                                      lower.find(L"youtube.com/watch") != std::wstring::npos || lower.find(L"youtu.be/") != std::wstring::npos ||
                                      lower.find(L"facebook.com/") != std::wstring::npos || lower.find(L"fb.watch/") != std::wstring::npos ||
                                      lower.find(L"instagram.com/") != std::wstring::npos || lower.find(L"tiktok.com/") != std::wstring::npos);
@@ -1847,7 +2008,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
                         if (isDl) {
                             GlobalUnlock(hData);
                             CloseClipboard();
-                            pThis->ShowAddUrlDialog();
+                            pThis->ShowAddUrlDialog(isAudioLink);
                             return 0;
                         }
                     }
@@ -1922,7 +2083,8 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         auto pData = (ExtDownloadData*)wParam;
         if (pData && pThis) {
             // Keep main window in tray/background. Only popup window will show!
-            pThis->OnAddUrlSubmitted(pData->url, pData->filename, L"", pData->userAgent, pData->cookies, pData->pageUrl, pData->audioUrl, pData->isDash, pData->qualityHeight);
+            pThis->OnAddUrlSubmitted(pData->url, pData->filename, L"", pData->userAgent, pData->cookies, pData->pageUrl,
+                pData->audioUrl, pData->isDash, pData->qualityHeight, pData->audioOnly, pData->audioFormat, pData->audioBitrate);
             delete pData;
         }
         return 0;
@@ -1998,6 +2160,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
                 HMENU hMenu = CreatePopupMenu();
                 AppendMenuW(hMenu, MF_STRING, ID_MENU_FILE_OPEN, L"&Open");
                 AppendMenuW(hMenu, MF_STRING, ID_MENU_FILE_OPEN_FOLDER, L"Open &Folder");
+                AppendMenuW(hMenu, MF_STRING, ID_MENU_EXTRACT_AUDIO, L"Extract &Audio (MP3)...");
                 AppendMenuW(hMenu, MF_STRING, ID_MENU_CALCULATE_HASH, L"Calculate &Checksum (MD5/SHA256)...");
                 AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
                 AppendMenuW(hMenu, MF_STRING, ID_TOOLBAR_RESUME, L"&Resume");
@@ -2039,7 +2202,19 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         case ID_MENU_TASKS_ADD_URL:
             ShowWindow(hWnd, SW_RESTORE);
             SetForegroundWindow(hWnd);
-            pThis->ShowAddUrlDialog();
+            pThis->ShowAddUrlDialog(false);
+            break;
+
+        case ID_TRAY_ADD_AUDIO:
+        case ID_TOOLBAR_ADD_AUDIO:
+        case ID_MENU_TASKS_ADD_AUDIO:
+            ShowWindow(hWnd, SW_RESTORE);
+            SetForegroundWindow(hWnd);
+            pThis->ShowAddUrlDialog(true);
+            break;
+
+        case ID_MENU_EXTRACT_AUDIO:
+            pThis->OnExtractAudioSelected();
             break;
 
         case ID_TOOLBAR_RESUME:

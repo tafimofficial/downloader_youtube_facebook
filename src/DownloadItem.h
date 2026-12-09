@@ -11,8 +11,10 @@ enum class DownloadStatus {
     Canceled
 };
 
-inline std::wstring StatusToString(DownloadStatus st, bool isMerging = false, const std::wstring& desc = L"") {
-    if (isMerging) return L"Merging audio and video (DASH)...";
+inline std::wstring StatusToString(DownloadStatus st, bool isMerging = false, const std::wstring& desc = L"", const std::wstring& muxStatus = L"") {
+    if (isMerging) {
+        return !muxStatus.empty() ? muxStatus : L"Merging audio and video (DASH)...";
+    }
     switch (st) {
     case DownloadStatus::Queued: return L"Queued";
     case DownloadStatus::Connecting: return L"Connecting...";
@@ -74,6 +76,11 @@ struct DownloadItem {
     uint32_t speedLimitKBps = 500; // in KB/sec
 
     int qualityHeight = 0; // Target video resolution height (1080, 720, 480, 2160, etc.)
+
+    // Audio Downloader Options
+    bool audioOnly = false;
+    std::wstring audioFormat = L"mp3";    // mp3, m4a, wav, flac, ogg, opus, aac, original
+    std::wstring audioBitrate = L"320";   // 320, 192, 128, 0 (best VBR)
 
     HWND hwndProgressPopup = NULL; // Image 1 popup window handle if open
 

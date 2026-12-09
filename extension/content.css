@@ -145,6 +145,28 @@
   color: #000000 !important;
 }
 
+.tafim-menu-section-title {
+  padding: 3px 16px 2px 16px !important;
+  font-size: 10px !important;
+  font-weight: bold !important;
+  color: #4f46e5 !important;
+  background: #f5f7ff !important;
+  letter-spacing: 0.2px !important;
+  cursor: default !important;
+}
+
+.tafim-audio-icon {
+  color: #7c3aed !important;
+  font-weight: bold !important;
+  margin-right: 4px !important;
+}
+
+.tafim-bar-audio-icon {
+  color: #7c3aed !important;
+  font-size: 12px !important;
+  margin-right: 5px !important;
+}
+
 /* Toast Notification */
 .tafim-toast-notification {
   position: fixed !important;

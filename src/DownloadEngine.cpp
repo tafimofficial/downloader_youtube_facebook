@@ -17,12 +17,38 @@ static std::wstring LocateFfmpeg() {
         return pathBuf;
     }
 
-    // 3. WinGet package directory
+    // 3. WinGet package directory (exact + wildcard fallback for version updates)
     wchar_t localAppData[MAX_PATH];
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_LOCAL_APPDATA, NULL, 0, localAppData))) {
-        std::wstring wingetFfmpeg = std::wstring(localAppData) + L"\\Microsoft\\WinGet\\Packages\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0.2-full_build\\bin\\ffmpeg.exe";
+        std::wstring wingetBase = std::wstring(localAppData) + L"\\Microsoft\\WinGet\\Packages";
+        std::wstring wingetFfmpeg = wingetBase + L"\\Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe\\ffmpeg-9.0.2-full_build\\bin\\ffmpeg.exe";
         if (GetFileAttributesW(wingetFfmpeg.c_str()) != INVALID_FILE_ATTRIBUTES) {
             return wingetFfmpeg;
+        }
+        WIN32_FIND_DATAW pkgFfd;
+        HANDLE hPkg = FindFirstFileW((wingetBase + L"\\Gyan.FFmpeg*").c_str(), &pkgFfd);
+        if (hPkg != INVALID_HANDLE_VALUE) {
+            do {
+                if (pkgFfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    std::wstring pkgDir = wingetBase + L"\\" + pkgFfd.cFileName;
+                    WIN32_FIND_DATAW subFfd;
+                    HANDLE hSub = FindFirstFileW((pkgDir + L"\\ffmpeg*").c_str(), &subFfd);
+                    if (hSub != INVALID_HANDLE_VALUE) {
+                        do {
+                            if (subFfd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                                std::wstring cand = pkgDir + L"\\" + subFfd.cFileName + L"\\bin\\ffmpeg.exe";
+                                if (GetFileAttributesW(cand.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                                    FindClose(hSub);
+                                    FindClose(hPkg);
+                                    return cand;
+                                }
+                            }
+                        } while (FindNextFileW(hSub, &subFfd));
+                        FindClose(hSub);
+                    }
+                }
+            } while (FindNextFileW(hPkg, &pkgFfd));
+            FindClose(hPkg);
         }
     }
 
@@ -110,15 +136,22 @@ static bool IsWebVideoPageUrl(const std::wstring& url) {
     std::wstring u = url;
     std::transform(u.begin(), u.end(), u.begin(), ::towlower);
     return IsYouTubeWatchUrl(url) ||
+           u.find(L"music.youtube.com/") != std::wstring::npos ||
            u.find(L"facebook.com/") != std::wstring::npos ||
            u.find(L"fb.watch/") != std::wstring::npos ||
+           u.find(L"fb.com/") != std::wstring::npos ||
            u.find(L"instagram.com/") != std::wstring::npos ||
            u.find(L"tiktok.com/") != std::wstring::npos ||
            u.find(L"twitter.com/") != std::wstring::npos ||
            u.find(L"x.com/") != std::wstring::npos ||
            u.find(L"vimeo.com/") != std::wstring::npos ||
            u.find(L"reddit.com/") != std::wstring::npos ||
-           u.find(L"dailymotion.com/") != std::wstring::npos;
+           u.find(L"dailymotion.com/") != std::wstring::npos ||
+           u.find(L"soundcloud.com/") != std::wstring::npos ||
+           u.find(L"bandcamp.com/") != std::wstring::npos ||
+           u.find(L"mixcloud.com/") != std::wstring::npos ||
+           u.find(L"audiomack.com/") != std::wstring::npos ||
+           u.find(L"twitch.tv/") != std::wstring::npos;
 }
 
 static bool IsGoogleVideoUrl(const std::wstring& url) {
@@ -240,8 +273,90 @@ static std::wstring SanitizeFilename(std::wstring name) {
     return name.empty() ? L"download.bin" : name;
 }
 
+static bool IsAudioExtension(const std::wstring& extLower) {
+    return extLower == L".mp3" || extLower == L".wav" || extLower == L".flac" ||
+           extLower == L".aac" || extLower == L".ogg" || extLower == L".m4a" ||
+           extLower == L".opus" || extLower == L".wma" || extLower == L".weba";
+}
+
+static std::wstring NormalizeAudioFormat(std::wstring fmt) {
+    std::transform(fmt.begin(), fmt.end(), fmt.begin(), ::towlower);
+    while (!fmt.empty() && (fmt.front() == L'.' || fmt.front() == L' ')) fmt.erase(0, 1);
+    while (!fmt.empty() && fmt.back() == L' ') fmt.pop_back();
+    if (fmt == L"vorbis") return L"ogg";
+    if (fmt == L"mp3" || fmt == L"m4a" || fmt == L"wav" || fmt == L"flac" ||
+        fmt == L"aac" || fmt == L"ogg" || fmt == L"opus" || fmt == L"original") {
+        return fmt;
+    }
+    return L"mp3";
+}
+
+static std::wstring GetAudioOutputExtension(const std::wstring& fmt) {
+    std::wstring n = NormalizeAudioFormat(fmt);
+    if (n == L"original") return L"m4a";
+    return n;
+}
+
+static std::wstring StripKnownMediaExtension(std::wstring name) {
+    const wchar_t* ext = PathFindExtensionW(name.c_str());
+    if (ext && *ext) {
+        std::wstring extLower = ext;
+        std::transform(extLower.begin(), extLower.end(), extLower.begin(), ::towlower);
+        if (IsAudioExtension(extLower) || extLower == L".mp4" || extLower == L".mkv" ||
+            extLower == L".webm" || extLower == L".avi" || extLower == L".mov" ||
+            extLower == L".flv" || extLower == L".wmv" || extLower == L".m4v" ||
+            extLower == L".ogv" || extLower == L".ts") {
+            return name.substr(0, name.length() - extLower.length());
+        }
+    }
+    return name;
+}
+
+static bool IsGenericMediaFilename(const std::wstring& name) {
+    std::wstring lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+    return lower.empty() || lower == L"watch" || lower == L"videoplayback" ||
+           lower == L"videoplayback.mp4" || lower == L"video.mp4" ||
+           lower == L"audio" || lower == L"audio.mp3" || lower == L"audio.m4a" ||
+           lower == L"download" || lower == L"download.bin";
+}
+
+static std::wstring Utf8ToWideStr(const std::string& utf8) {
+    if (utf8.empty()) return L"";
+    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, NULL, 0);
+    if (wlen <= 0) return L"";
+    std::wstring out(wlen, 0);
+    MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), -1, &out[0], wlen);
+    while (!out.empty() && out.back() == L'\0') out.pop_back();
+    return out;
+}
+
+static std::wstring DetectExtensionFromUrlOrMime(const std::wstring& url) {
+    std::wstring u = url;
+    size_t q = u.find(L'?');
+    if (q != std::wstring::npos) u = u.substr(0, q);
+    std::transform(u.begin(), u.end(), u.begin(), ::towlower);
+    const wchar_t* exts[] = { L".mp3", L".m4a", L".aac", L".wav", L".flac", L".ogg", L".opus", L".webm", L".mp4" };
+    for (auto e : exts) {
+        size_t len = wcslen(e);
+        if (u.length() >= len && u.compare(u.length() - len, len, e) == 0) {
+            return std::wstring(e + 1);
+        }
+    }
+    std::wstring fullLower = url;
+    std::transform(fullLower.begin(), fullLower.end(), fullLower.begin(), ::towlower);
+    if (fullLower.find(L"mime=audio%2fwebm") != std::wstring::npos || fullLower.find(L"mime=audio/webm") != std::wstring::npos) return L"webm";
+    if (fullLower.find(L"mime=audio%2fmp4") != std::wstring::npos || fullLower.find(L"mime=audio/mp4") != std::wstring::npos) return L"m4a";
+    if (fullLower.find(L"mime=audio%2fmpeg") != std::wstring::npos || fullLower.find(L"mime=audio/mpeg") != std::wstring::npos) return L"mp3";
+    return L"";
+}
+
 static void UpdateItemCategoryFromExt(DownloadItem* item) {
     if (!item) return;
+    if (item->audioOnly) {
+        item->category = L"Music";
+        return;
+    }
     std::wstring ext = PathFindExtensionW(item->fileName.c_str());
     std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
     if (ext == L".zip" || ext == L".rar" || ext == L".7z" || ext == L".tar" || ext == L".gz") {
@@ -250,7 +365,7 @@ static void UpdateItemCategoryFromExt(DownloadItem* item) {
         item->category = L"Programs";
     } else if (ext == L".mp4" || ext == L".mkv" || ext == L".avi" || ext == L".webm" || ext == L".ogv" || ext == L".mov") {
         item->category = L"Video";
-    } else if (ext == L".mp3" || ext == L".wav" || ext == L".flac" || ext == L".aac" || ext == L".ogg") {
+    } else if (IsAudioExtension(ext)) {
         item->category = L"Music";
     } else if (ext == L".pdf" || ext == L".doc" || ext == L".docx" || ext == L".txt" || ext == L".epub" || ext == L".xlsx" || ext == L".pptx") {
         item->category = L"Documents";
@@ -555,7 +670,7 @@ private:
                 std::wstring parsed = ExtractFilenameFromContentDisposition(cdHeader);
                 if (!parsed.empty()) {
                     std::wstring sanitized = SanitizeFilename(parsed);
-                    if (m_item->fileName.empty() || m_item->fileName == L"download.bin" || m_item->fileName == L"uc" || m_item->fileName.find(L'.') == std::wstring::npos) {
+                    if (!m_item->audioOnly && (m_item->fileName.empty() || m_item->fileName == L"download.bin" || m_item->fileName == L"uc" || m_item->fileName.find(L'.') == std::wstring::npos)) {
                         m_item->fileName = sanitized;
                         UpdateItemCategoryFromExt(m_item.get());
                     }
@@ -883,43 +998,337 @@ private:
         m_isRunning = false;
     }
 
+    bool RunHiddenProcessWait(const std::wstring& cmd, DWORD timeoutMs = 300000) {
+        STARTUPINFOW si = { sizeof(si) };
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi = { 0 };
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(0);
+
+        if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            return false;
+        }
+        m_hChildProcess = pi.hProcess;
+
+        DWORD elapsed = 0;
+        DWORD exitCode = 1;
+        while (elapsed < timeoutMs && !m_isPaused && !m_isCanceled) {
+            DWORD waitRes = WaitForSingleObject(pi.hProcess, 250);
+            if (waitRes == WAIT_OBJECT_0) {
+                GetExitCodeProcess(pi.hProcess, &exitCode);
+                break;
+            }
+            elapsed += 250;
+        }
+        if (m_isPaused || m_isCanceled) {
+            TerminateProcess(pi.hProcess, 1);
+            exitCode = 1;
+        }
+        m_hChildProcess = NULL;
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        return exitCode == 0;
+    }
+
+    static bool FileExistsAndNonEmpty(const std::wstring& path, uint64_t* outSize = nullptr) {
+        HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile == INVALID_HANDLE_VALUE) return false;
+        LARGE_INTEGER sz = { 0 };
+        GetFileSizeEx(hFile, &sz);
+        CloseHandle(hFile);
+        if (outSize) *outSize = (uint64_t)sz.QuadPart;
+        return sz.QuadPart > 256;
+    }
+
+    bool ConvertStreamToAudioFile(const std::wstring& inputPath, const std::wstring& outputPath, const std::wstring& audioFormat, const std::wstring& audioBitrate) {
+        std::wstring fmt = NormalizeAudioFormat(audioFormat);
+        std::wstring br = (audioBitrate == L"128" || audioBitrate == L"192" || audioBitrate == L"256" || audioBitrate == L"320") ? audioBitrate : L"320";
+        std::wstring ffmpeg = LocateFfmpeg();
+
+        auto runFfmpeg = [&](const std::wstring& codecArgs) -> bool {
+            std::wstring cmd = L"\"" + ffmpeg + L"\" -y -i \"" + inputPath + L"\" " + codecArgs + L" \"" + outputPath + L"\"";
+            return RunHiddenProcessWait(cmd, 300000) && FileExistsAndNonEmpty(outputPath);
+        };
+
+        if (fmt == L"mp3") {
+            std::wstring qArgs = (audioBitrate == L"0") ? L"-q:a 0" : (L"-b:a " + br + L"k");
+            return runFfmpeg(L"-vn -c:a libmp3lame " + qArgs + L" -id3v2_version 3");
+        } else if (fmt == L"m4a") {
+            if (runFfmpeg(L"-vn -c:a copy -movflags +faststart")) return true;
+            return runFfmpeg(L"-vn -c:a aac -b:a " + br + L"k -movflags +faststart");
+        } else if (fmt == L"aac") {
+            return runFfmpeg(L"-vn -c:a aac -b:a " + br + L"k");
+        } else if (fmt == L"wav") {
+            return runFfmpeg(L"-vn -c:a pcm_s16le");
+        } else if (fmt == L"flac") {
+            return runFfmpeg(L"-vn -c:a flac");
+        } else if (fmt == L"ogg") {
+            return runFfmpeg(L"-vn -c:a libvorbis -q:a 6");
+        } else if (fmt == L"opus") {
+            std::wstring opusBr = (br == L"320") ? L"192" : br;
+            return runFfmpeg(L"-vn -c:a libopus -b:a " + opusBr + L"k");
+        } else {
+            // original: remux audio cleanly without video stream if possible
+            if (runFfmpeg(L"-vn -c:a copy")) return true;
+            return CopyFileW(inputPath.c_str(), outputPath.c_str(), FALSE) && FileExistsAndNonEmpty(outputPath);
+        }
+    }
+
+    void RunLocalAudioExtraction(const std::wstring& sourcePath) {
+        m_item->category = L"Music";
+        m_item->status = DownloadStatus::Downloading;
+        m_item->resumeCapable = false;
+        m_item->connections.clear();
+        ConnectionInfo conn;
+        conn.id = 1;
+        std::wstring fmt = NormalizeAudioFormat(m_item->audioFormat);
+        std::wstring fmtUpper = fmt;
+        std::transform(fmtUpper.begin(), fmtUpper.end(), fmtUpper.begin(), ::towupper);
+        conn.status = L"Extracting " + fmtUpper + L" audio...";
+        m_item->connections.push_back(conn);
+
+        if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Downloading);
+
+        uint64_t srcSize = 0;
+        if (!FileExistsAndNonEmpty(sourcePath, &srcSize)) {
+            m_item->status = DownloadStatus::Error;
+            m_item->description = L"Source media file not found";
+            if (m_callback) m_callback->OnFinished(m_item->id, false, m_item->description);
+            m_isRunning = false;
+            return;
+        }
+        m_item->totalBytes = srcSize;
+
+        CreateDirectoryW(m_item->savePath.c_str(), NULL);
+        std::wstring outExt = GetAudioOutputExtension(fmt);
+        std::wstring baseName = StripKnownMediaExtension(SanitizeFilename(m_item->fileName));
+        if (IsGenericMediaFilename(baseName)) {
+            wchar_t* srcFn = PathFindFileNameW(sourcePath.c_str());
+            baseName = StripKnownMediaExtension(SanitizeFilename(srcFn ? srcFn : L"audio"));
+        }
+        m_item->fileName = baseName + L"." + outExt;
+
+        wchar_t fullOut[MAX_PATH];
+        PathCombineW(fullOut, m_item->savePath.c_str(), m_item->fileName.c_str());
+
+        m_item->isMerging = true;
+        m_item->muxStatus = L"Extracting " + fmtUpper + L" audio...";
+        m_item->connections[0].status = m_item->muxStatus;
+        if (m_callback) {
+            m_callback->OnProgress(m_item->id);
+            m_callback->OnStatusChange(m_item->id, DownloadStatus::Downloading);
+        }
+
+        bool ok = ConvertStreamToAudioFile(sourcePath, fullOut, fmt, m_item->audioBitrate);
+        m_item->isMerging = false;
+        m_item->muxStatus.clear();
+
+        if (m_isPaused) {
+            m_item->status = DownloadStatus::Paused;
+            m_item->connections[0].status = L"Paused";
+            if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Paused);
+        } else if (m_isCanceled) {
+            m_item->status = DownloadStatus::Canceled;
+            m_item->connections[0].status = L"Canceled";
+            if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Canceled);
+        } else if (ok) {
+            uint64_t finalSize = 0;
+            FileExistsAndNonEmpty(fullOut, &finalSize);
+            m_item->totalBytes = finalSize;
+            m_item->downloadedBytes = finalSize;
+            m_item->connections[0].downloadedBytes = finalSize;
+            m_item->connections[0].endByte = finalSize > 0 ? finalSize - 1 : 0;
+            m_item->connections[0].status = L"Complete";
+            m_item->status = DownloadStatus::Complete;
+            m_item->speedBytesPerSec = 0;
+            m_item->timeLeftSec = 0;
+            if (m_callback) {
+                m_callback->OnProgress(m_item->id);
+                m_callback->OnFinished(m_item->id, true, L"");
+            }
+        } else {
+            m_item->status = DownloadStatus::Error;
+            m_item->description = L"Audio extraction failed (verify ffmpeg is available)";
+            m_item->connections[0].status = L"Error";
+            if (m_callback) m_callback->OnFinished(m_item->id, false, m_item->description);
+        }
+        m_isRunning = false;
+    }
+
+    void RunAudioDirectDownload() {
+        m_item->category = L"Music";
+        m_item->isDash = false; // Single-stream download for audio-only mode
+        m_item->status = DownloadStatus::Connecting;
+        if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Connecting);
+
+        std::wstring streamUrl = !m_item->audioUrl.empty() ? m_item->audioUrl : m_item->url;
+        std::wstring fmt = NormalizeAudioFormat(m_item->audioFormat);
+        std::wstring srcExt = DetectExtensionFromUrlOrMime(streamUrl);
+        std::wstring outExt = (fmt == L"original" && !srcExt.empty()) ? srcExt : GetAudioOutputExtension(fmt);
+
+        std::wstring baseName = StripKnownMediaExtension(SanitizeFilename(m_item->fileName));
+        if (IsGenericMediaFilename(baseName)) {
+            baseName = L"audio";
+        }
+        m_item->fileName = baseName + L"." + outExt;
+
+        CreateDirectoryW(m_item->savePath.c_str(), NULL);
+        wchar_t fullFilePath[MAX_PATH];
+        PathCombineW(fullFilePath, m_item->savePath.c_str(), m_item->fileName.c_str());
+
+        std::wstring tempPath = std::wstring(fullFilePath) + L".audio_src.tmp";
+
+        m_item->connections.clear();
+        ConnectionInfo conn;
+        conn.id = 1;
+        conn.status = L"Connecting audio stream...";
+        m_item->connections.push_back(conn);
+
+        m_item->status = DownloadStatus::Downloading;
+        if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Downloading);
+
+        uint64_t dlTotal = 0;
+        bool dlOk = DownloadSingleStreamDirect(streamUrl, tempPath, dlTotal, 0, L"Audio");
+
+        if (m_isPaused) {
+            m_item->status = DownloadStatus::Paused;
+            if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Paused);
+            m_isRunning = false;
+            return;
+        }
+        if (m_isCanceled) {
+            DeleteFileW(tempPath.c_str());
+            m_item->status = DownloadStatus::Canceled;
+            if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Canceled);
+            m_isRunning = false;
+            return;
+        }
+
+        // If direct CDN audio stream failed/expired and we have a supported web page referer (e.g. Facebook), fallback to yt-dlp
+        if (!dlOk) {
+            DeleteFileW(tempPath.c_str());
+            if (!m_item->referer.empty() && IsWebVideoPageUrl(m_item->referer)) {
+                RunYtDlpDownload(m_item->referer);
+                return;
+            }
+            m_item->status = DownloadStatus::Error;
+            m_item->speedBytesPerSec = 0;
+            m_item->timeLeftSec = 0;
+            if (m_callback) m_callback->OnFinished(m_item->id, false, L"Failed to download audio stream");
+            m_isRunning = false;
+            return;
+        }
+
+        bool convOk = false;
+        // Skip re-encoding if already in the target audio format (except DASH m4a which benefits from faststart remux)
+        if ((fmt == L"original" && !srcExt.empty() && srcExt != L"mp4") ||
+            (!srcExt.empty() && srcExt == outExt && (srcExt == L"mp3" || srcExt == L"wav" || srcExt == L"flac" || srcExt == L"ogg" || srcExt == L"opus"))) {
+            convOk = (MoveFileExW(tempPath.c_str(), fullFilePath, MOVEFILE_REPLACE_EXISTING) != FALSE);
+        } else {
+            std::wstring fmtUpper = outExt;
+            std::transform(fmtUpper.begin(), fmtUpper.end(), fmtUpper.begin(), ::towupper);
+            m_item->isMerging = true;
+            m_item->muxStatus = L"Converting to " + fmtUpper + L" audio...";
+            m_item->connections[0].status = m_item->muxStatus;
+            if (m_callback) {
+                m_callback->OnProgress(m_item->id);
+                m_callback->OnStatusChange(m_item->id, DownloadStatus::Downloading);
+            }
+
+            convOk = ConvertStreamToAudioFile(tempPath, fullFilePath, fmt, m_item->audioBitrate);
+            m_item->isMerging = false;
+            m_item->muxStatus.clear();
+
+            if (convOk) {
+                DeleteFileW(tempPath.c_str());
+            } else if (fmt == L"original") {
+                convOk = (MoveFileExW(tempPath.c_str(), fullFilePath, MOVEFILE_REPLACE_EXISTING) != FALSE);
+            } else {
+                DeleteFileW(tempPath.c_str());
+            }
+        }
+
+        if (m_isPaused) {
+            m_item->status = DownloadStatus::Paused;
+            if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Paused);
+        } else if (m_isCanceled) {
+            m_item->status = DownloadStatus::Canceled;
+            if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Canceled);
+        } else if (convOk) {
+            uint64_t finalSz = 0;
+            FileExistsAndNonEmpty(fullFilePath, &finalSz);
+            if (finalSz > 0) {
+                m_item->totalBytes = finalSz;
+                m_item->downloadedBytes = finalSz;
+            }
+            m_item->status = DownloadStatus::Complete;
+            m_item->connections[0].status = L"Complete";
+            m_item->speedBytesPerSec = 0;
+            m_item->timeLeftSec = 0;
+            if (m_callback) {
+                m_callback->OnProgress(m_item->id);
+                m_callback->OnFinished(m_item->id, true, L"");
+            }
+        } else {
+            m_item->status = DownloadStatus::Error;
+            m_item->description = L"Failed to convert audio stream";
+            if (m_callback) m_callback->OnFinished(m_item->id, false, m_item->description);
+        }
+        m_isRunning = false;
+    }
+
     void RunYtDlpDownload(const std::wstring& videoUrl) {
+        bool audioMode = m_item->audioOnly;
+        std::wstring fmt = NormalizeAudioFormat(m_item->audioFormat);
+        std::wstring outAudioExt = GetAudioOutputExtension(fmt);
+        if (audioMode) {
+            m_item->category = L"Music";
+        }
+
         m_item->status = DownloadStatus::Downloading;
         if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Downloading);
 
         m_item->connections.clear();
         ConnectionInfo conn;
         conn.id = 1;
-        conn.status = L"Connecting (DASH Video+Audio)...";
+        conn.status = audioMode ? L"Connecting (Audio Extractor)..." : L"Connecting (DASH Video+Audio)...";
         m_item->connections.push_back(conn);
+
+        FILETIME ftStart = { 0, 0 };
+        GetSystemTimeAsFileTime(&ftStart);
 
         wchar_t fullOut[MAX_PATH];
         std::wstring outTemplate;
-        if (m_item->fileName.empty() || m_item->fileName == L"watch" || m_item->fileName == L"videoplayback" || m_item->fileName == L"videoplayback.mp4" || m_item->fileName == L"video.mp4" || m_item->fileName == L"download.bin") {
+        if (IsGenericMediaFilename(m_item->fileName)) {
             wchar_t tpl[MAX_PATH];
             PathCombineW(tpl, m_item->savePath.c_str(), L"%(title)s.%(ext)s");
             outTemplate = tpl;
-            PathCombineW(fullOut, m_item->savePath.c_str(), L"video.mp4");
+            PathCombineW(fullOut, m_item->savePath.c_str(), audioMode ? (L"audio." + outAudioExt).c_str() : L"video.mp4");
         } else {
-            std::wstring fn = m_item->fileName;
-            std::wstring lower = fn;
-            std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
-            if (lower.find(L".mp4") == std::wstring::npos && lower.find(L".mkv") == std::wstring::npos && lower.find(L".webm") == std::wstring::npos) {
-                fn += L".mp4";
+            std::wstring fn = SanitizeFilename(m_item->fileName);
+            if (audioMode) {
+                std::wstring base = StripKnownMediaExtension(fn);
+                if (base.empty()) base = L"audio";
+                wchar_t tpl[MAX_PATH];
+                PathCombineW(tpl, m_item->savePath.c_str(), (base + L".%(ext)s").c_str());
+                outTemplate = tpl;
+                std::wstring expectedName = (fmt == L"original") ? base : (base + L"." + outAudioExt);
+                m_item->fileName = expectedName;
+                PathCombineW(fullOut, m_item->savePath.c_str(), expectedName.c_str());
+            } else {
+                std::wstring lower = fn;
+                std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
+                if (lower.find(L".mp4") == std::wstring::npos && lower.find(L".mkv") == std::wstring::npos && lower.find(L".webm") == std::wstring::npos) {
+                    fn += L".mp4";
+                }
+                wchar_t tpl[MAX_PATH];
+                PathCombineW(tpl, m_item->savePath.c_str(), fn.c_str());
+                outTemplate = tpl;
+                wcscpy_s(fullOut, tpl);
             }
-            wchar_t tpl[MAX_PATH];
-            PathCombineW(tpl, m_item->savePath.c_str(), fn.c_str());
-            outTemplate = tpl;
-            wcscpy_s(fullOut, tpl);
         }
         CreateDirectoryW(m_item->savePath.c_str(), NULL);
-
-        std::wstring fmtFilter;
-        if (m_item->qualityHeight > 0) {
-            fmtFilter = L"bestvideo[height<=" + std::to_wstring(m_item->qualityHeight) + L"][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=" + std::to_wstring(m_item->qualityHeight) + L"]+bestaudio/best[height<=" + std::to_wstring(m_item->qualityHeight) + L"]/best";
-        } else {
-            fmtFilter = L"bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best";
-        }
 
         std::wstring ytdlp = LocateYtDlp();
         std::wstring toolPrefix = !ytdlp.empty() ? (L"\"" + ytdlp + L"\"") : L"yt-dlp";
@@ -927,7 +1336,11 @@ private:
         if (!m_item->userAgent.empty()) {
             extraHdrs += L" --user-agent \"" + m_item->userAgent + L"\"";
         }
-        extraHdrs += L" --referer \"https://www.youtube.com/\"";
+        if (!m_item->referer.empty() && !IsYouTubeWatchUrl(videoUrl)) {
+            extraHdrs += L" --referer \"" + m_item->referer + L"\"";
+        } else if (IsYouTubeWatchUrl(videoUrl)) {
+            extraHdrs += L" --referer \"https://www.youtube.com/\"";
+        }
 
         std::wstring ffmpeg = LocateFfmpeg();
         std::wstring ffmpegDir;
@@ -939,15 +1352,42 @@ private:
         }
         std::wstring ffmpegArg = !ffmpegDir.empty() ? (L" --ffmpeg-location \"" + ffmpegDir + L"\"") : L"";
 
-        std::wstring cmd = toolPrefix + L" --newline --no-colors --windows-filenames --no-playlist" + ffmpegArg +
-            L" -f \"" + fmtFilter + L"\" --merge-output-format mp4" + extraHdrs + L" -o \"" +
-            outTemplate + L"\" \"" + videoUrl + L"\"";
+        std::wstring cmd;
+        if (audioMode) {
+            std::wstring fmtFilter;
+            if (fmt == L"m4a") {
+                fmtFilter = L"bestaudio[ext=m4a]/bestaudio/best";
+            } else if (fmt == L"opus") {
+                fmtFilter = L"bestaudio[ext=webm]/bestaudio/best";
+            } else {
+                fmtFilter = L"bestaudio/best";
+            }
+
+            std::wstring ytdlpAudioFmt = (fmt == L"ogg") ? L"vorbis" : (fmt == L"original" ? L"best" : fmt);
+            std::wstring br = m_item->audioBitrate;
+            std::wstring qualArg = (br == L"128" || br == L"192" || br == L"256" || br == L"320") ? (br + L"K") : L"0";
+
+            cmd = toolPrefix + L" --newline --no-colors --windows-filenames --no-playlist" + ffmpegArg +
+                L" -f \"" + fmtFilter + L"\" -x --audio-format " + ytdlpAudioFmt + L" --audio-quality " + qualArg +
+                L" --embed-metadata" + extraHdrs + L" -o \"" + outTemplate + L"\" \"" + videoUrl + L"\"";
+        } else {
+            std::wstring fmtFilter;
+            if (m_item->qualityHeight > 0) {
+                fmtFilter = L"bestvideo[height<=" + std::to_wstring(m_item->qualityHeight) + L"][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=" + std::to_wstring(m_item->qualityHeight) + L"]+bestaudio/best[height<=" + std::to_wstring(m_item->qualityHeight) + L"]/best";
+            } else {
+                fmtFilter = L"bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best";
+            }
+            cmd = toolPrefix + L" --newline --no-colors --windows-filenames --no-playlist" + ffmpegArg +
+                L" -f \"" + fmtFilter + L"\" --merge-output-format mp4" + extraHdrs + L" -o \"" +
+                outTemplate + L"\" \"" + videoUrl + L"\"";
+        }
 
         SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
         HANDLE hReadPipe, hWritePipe;
         if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
             m_item->status = DownloadStatus::Error;
             if (m_callback) m_callback->OnFinished(m_item->id, false, L"Failed to create execution pipe");
+            m_isRunning = false;
             return;
         }
         SetHandleInformation(hReadPipe, HANDLE_FLAG_INHERIT, 0);
@@ -967,6 +1407,7 @@ private:
             CloseHandle(hReadPipe);
             m_item->status = DownloadStatus::Error;
             if (m_callback) m_callback->OnFinished(m_item->id, false, L"Failed to launch yt-dlp downloader");
+            m_isRunning = false;
             return;
         }
         CloseHandle(hWritePipe);
@@ -975,6 +1416,16 @@ private:
         char buffer[1024];
         DWORD bytesRead = 0;
         std::string lineBuf;
+        std::wstring lastErrorLine;
+
+        auto updateDestFromUtf8 = [&](const std::string& dest) {
+            std::wstring wdest = Utf8ToWideStr(dest);
+            if (!wdest.empty() && wdest.length() < MAX_PATH) {
+                wcscpy_s(fullOut, wdest.c_str());
+                wchar_t* pfn = PathFindFileNameW(fullOut);
+                if (pfn && wcslen(pfn) > 0) m_item->fileName = pfn;
+            }
+        };
 
         while (!m_isPaused && !m_isCanceled && ReadFile(hReadPipe, buffer, sizeof(buffer) - 1, &bytesRead, NULL) && bytesRead > 0) {
             buffer[bytesRead] = 0;
@@ -984,33 +1435,30 @@ private:
             while ((newline = lineBuf.find('\n')) != std::string::npos) {
                 std::string line = lineBuf.substr(0, newline);
                 lineBuf.erase(0, newline + 1);
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+
+                if (line.find("ERROR:") != std::string::npos) {
+                    lastErrorLine = Utf8ToWideStr(line);
+                }
 
                 if (line.find("[download] Destination: ") != std::string::npos) {
                     std::string dest = line.substr(line.find("[download] Destination: ") + 24);
-                    while (!dest.empty() && (dest.back() == '\r' || dest.back() == ' ')) dest.pop_back();
-                    int wlen = MultiByteToWideChar(CP_UTF8, 0, dest.c_str(), -1, NULL, 0);
-                    if (wlen > 0) {
-                        std::wstring wdest(wlen, 0);
-                        MultiByteToWideChar(CP_UTF8, 0, dest.c_str(), -1, &wdest[0], wlen);
-                        if (!wdest.empty() && wdest.back() == L'\0') wdest.pop_back();
-                        wcscpy_s(fullOut, wdest.c_str());
-                        wchar_t* pfn = PathFindFileNameW(fullOut);
-                        if (pfn && wcslen(pfn) > 0) m_item->fileName = pfn;
+                    updateDestFromUtf8(dest);
+                } else if (line.find("[ExtractAudio] Destination: ") != std::string::npos) {
+                    std::string dest = line.substr(line.find("[ExtractAudio] Destination: ") + 28);
+                    updateDestFromUtf8(dest);
+                    m_item->isMerging = true;
+                    std::wstring fmtUpper = outAudioExt;
+                    std::transform(fmtUpper.begin(), fmtUpper.end(), fmtUpper.begin(), ::towupper);
+                    m_item->muxStatus = L"Converting to " + fmtUpper + L" audio...";
+                    if (!m_item->connections.empty()) {
+                        m_item->connections[0].status = m_item->muxStatus;
                     }
                 } else if (line.find("[Merger] Merging formats into \"") != std::string::npos) {
                     size_t q1 = line.find('"');
                     size_t q2 = line.rfind('"');
                     if (q1 != std::string::npos && q2 != std::string::npos && q2 > q1) {
-                        std::string dest = line.substr(q1 + 1, q2 - q1 - 1);
-                        int wlen = MultiByteToWideChar(CP_UTF8, 0, dest.c_str(), -1, NULL, 0);
-                        if (wlen > 0) {
-                            std::wstring wdest(wlen, 0);
-                            MultiByteToWideChar(CP_UTF8, 0, dest.c_str(), -1, &wdest[0], wlen);
-                            if (!wdest.empty() && wdest.back() == L'\0') wdest.pop_back();
-                            wcscpy_s(fullOut, wdest.c_str());
-                            wchar_t* pfn = PathFindFileNameW(fullOut);
-                            if (pfn && wcslen(pfn) > 0) m_item->fileName = pfn;
-                        }
+                        updateDestFromUtf8(line.substr(q1 + 1, q2 - q1 - 1));
                     }
                 }
 
@@ -1067,10 +1515,19 @@ private:
                         m_item->connections[0].endByte = m_item->totalBytes > 0 ? m_item->totalBytes - 1 : 0;
                         m_item->connections[0].status = L"Receiving data...";
                     }
+                } else if (line.find("[ExtractAudio]") != std::string::npos) {
+                    m_item->isMerging = true;
+                    std::wstring fmtUpper = outAudioExt;
+                    std::transform(fmtUpper.begin(), fmtUpper.end(), fmtUpper.begin(), ::towupper);
+                    m_item->muxStatus = L"Converting to " + fmtUpper + L" audio...";
+                    if (!m_item->connections.empty()) {
+                        m_item->connections[0].status = m_item->muxStatus;
+                    }
                 } else if (line.find("[Merger]") != std::string::npos || line.find("Merging") != std::string::npos) {
                     m_item->isMerging = true;
+                    m_item->muxStatus = L"Merging audio and video (DASH)...";
                     if (!m_item->connections.empty()) {
-                        m_item->connections[0].status = L"Merging audio and video (DASH)...";
+                        m_item->connections[0].status = m_item->muxStatus;
                     }
                 }
                 if (m_callback) m_callback->OnProgress(m_item->id);
@@ -1089,6 +1546,8 @@ private:
         m_hChildProcess = NULL;
 
         if (m_isPaused) {
+            m_item->isMerging = false;
+            m_item->muxStatus.clear();
             m_item->status = DownloadStatus::Paused;
             m_item->speedBytesPerSec = 0;
             m_item->timeLeftSec = 0;
@@ -1098,6 +1557,8 @@ private:
             return;
         }
         if (m_isCanceled) {
+            m_item->isMerging = false;
+            m_item->muxStatus.clear();
             m_item->status = DownloadStatus::Canceled;
             m_item->speedBytesPerSec = 0;
             m_item->timeLeftSec = 0;
@@ -1108,26 +1569,30 @@ private:
         }
 
         m_item->isMerging = false;
+        m_item->muxStatus.clear();
         if (exitCode == 0) {
-            HANDLE hChk = CreateFileW(fullOut, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-            if (hChk != INVALID_HANDLE_VALUE) {
-                LARGE_INTEGER sz;
-                GetFileSizeEx(hChk, &sz);
-                CloseHandle(hChk);
-                m_item->totalBytes = sz.QuadPart;
-                m_item->downloadedBytes = sz.QuadPart;
+            uint64_t finalSz = 0;
+            if (FileExistsAndNonEmpty(fullOut, &finalSz)) {
+                m_item->totalBytes = finalSz;
+                m_item->downloadedBytes = finalSz;
             } else {
                 WIN32_FIND_DATAW ffd;
                 wchar_t searchPattern[MAX_PATH];
-                PathCombineW(searchPattern, m_item->savePath.c_str(), L"*.mp4");
+                std::wstring glob = audioMode ? ((fmt == L"original") ? L"*.*" : (L"*." + outAudioExt)) : L"*.mp4";
+                PathCombineW(searchPattern, m_item->savePath.c_str(), glob.c_str());
                 HANDLE hFind = FindFirstFileW(searchPattern, &ffd);
                 if (hFind != INVALID_HANDLE_VALUE) {
-                    FILETIME latestTime = { 0, 0 };
+                    FILETIME latestTime = ftStart;
                     std::wstring bestFile;
                     uint64_t bestSize = 0;
                     do {
                         if (!(ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                            if (CompareFileTime(&ffd.ftLastWriteTime, &latestTime) > 0) {
+                            std::wstring candExt = PathFindExtensionW(ffd.cFileName);
+                            std::transform(candExt.begin(), candExt.end(), candExt.begin(), ::towlower);
+                            if (audioMode && fmt == L"original" && !IsAudioExtension(candExt) && candExt != L".webm") {
+                                continue;
+                            }
+                            if (CompareFileTime(&ffd.ftLastWriteTime, &latestTime) >= 0) {
                                 latestTime = ffd.ftLastWriteTime;
                                 bestFile = ffd.cFileName;
                                 ULARGE_INTEGER ul;
@@ -1138,7 +1603,7 @@ private:
                         }
                     } while (FindNextFileW(hFind, &ffd));
                     FindClose(hFind);
-                    if (!bestFile.empty() && bestSize > 1024) {
+                    if (!bestFile.empty() && bestSize > 256) {
                         m_item->fileName = bestFile;
                         PathCombineW(fullOut, m_item->savePath.c_str(), bestFile.c_str());
                         m_item->totalBytes = bestSize;
@@ -1146,9 +1611,11 @@ private:
                     }
                 }
             }
+            UpdateItemCategoryFromExt(m_item.get());
             m_item->status = DownloadStatus::Complete;
             if (!m_item->connections.empty()) {
                 m_item->connections[0].status = L"Complete";
+                m_item->connections[0].downloadedBytes = m_item->downloadedBytes;
             }
             m_item->speedBytesPerSec = 0;
             m_item->timeLeftSec = 0;
@@ -1158,12 +1625,20 @@ private:
             }
         } else {
             m_item->status = DownloadStatus::Error;
-            if (m_callback) m_callback->OnFinished(m_item->id, false, L"Video download failed");
+            std::wstring errText = !lastErrorLine.empty() ? lastErrorLine : (audioMode ? L"Audio download failed" : L"Video download failed");
+            m_item->description = errText;
+            if (m_callback) m_callback->OnFinished(m_item->id, false, errText);
         }
+        m_isRunning = false;
     }
 
     void Run() {
         if (!m_item) return;
+
+        if (m_item->url.rfind(L"localfile://", 0) == 0) {
+            RunLocalAudioExtraction(m_item->url.substr(12));
+            return;
+        }
 
         if (IsGoogleVideoUrl(m_item->url)) {
             m_item->url = SanitizeGoogleVideoUrl(m_item->url);
@@ -1185,6 +1660,16 @@ private:
         // Sniffed UMP/SABR segments are ~30KB init packets, not full videos.
         if (!youtubePage.empty()) {
             RunYtDlpDownload(youtubePage);
+            return;
+        }
+
+        // Audio-only downloads: extract/convert audio via yt-dlp (web pages) or direct stream + ffmpeg
+        if (m_item->audioOnly) {
+            if (IsWebVideoPageUrl(m_item->url)) {
+                RunYtDlpDownload(m_item->url);
+                return;
+            }
+            RunAudioDirectDownload();
             return;
         }
 
@@ -2122,23 +2607,30 @@ std::shared_ptr<DownloadTask> DownloadEngine::FindTask(int id) {
 
 int DownloadEngine::AddDownload(const std::wstring& url, const std::wstring& saveFolder, const std::wstring& customFilename, const std::wstring& category,
     const std::wstring& userAgent, const std::wstring& cookies, const std::wstring& referer,
-    const std::wstring& audioUrl, bool isDash, int qualityHeight) {
+    const std::wstring& audioUrl, bool isDash, int qualityHeight,
+    bool audioOnly, const std::wstring& audioFormat, const std::wstring& audioBitrate) {
     std::lock_guard<std::mutex> lock(m_mutex);
 
     auto item = std::make_shared<DownloadItem>();
     item->id = m_nextId++;
     item->url = url;
     item->audioUrl = audioUrl;
-    item->isDash = isDash || !audioUrl.empty();
-    item->qualityHeight = qualityHeight;
+    item->audioOnly = audioOnly;
+    item->audioFormat = NormalizeAudioFormat(audioFormat);
+    item->audioBitrate = audioBitrate.empty() ? L"320" : audioBitrate;
+    item->isDash = audioOnly ? false : (isDash || !audioUrl.empty());
+    item->qualityHeight = audioOnly ? 0 : qualityHeight;
     item->savePath = saveFolder;
-    item->category = category;
+    item->category = audioOnly ? L"Music" : category;
     item->userAgent = userAgent;
     item->cookies = cookies;
     item->referer = referer;
 
     if (!customFilename.empty()) {
         item->fileName = customFilename;
+    } else if (audioOnly) {
+        std::wstring ext = GetAudioOutputExtension(item->audioFormat);
+        item->fileName = L"audio." + ext;
     } else {
         // Extract filename from URL
         size_t lastSlash = url.find_last_of(L"/\\");
@@ -2152,20 +2644,7 @@ int DownloadEngine::AddDownload(const std::wstring& url, const std::wstring& sav
         }
     }
 
-    // Determine category automatically if default
-    std::wstring ext = PathFindExtensionW(item->fileName.c_str());
-    std::transform(ext.begin(), ext.end(), ext.begin(), ::towlower);
-    if (ext == L".zip" || ext == L".rar" || ext == L".7z" || ext == L".tar" || ext == L".gz") {
-        item->category = L"Compressed";
-    } else if (ext == L".exe" || ext == L".msi" || ext == L".bat" || ext == L".cmd") {
-        item->category = L"Programs";
-    } else if (ext == L".mp4" || ext == L".mkv" || ext == L".avi" || ext == L".webm" || ext == L".ogv" || ext == L".mov") {
-        item->category = L"Video";
-    } else if (ext == L".mp3" || ext == L".wav" || ext == L".flac" || ext == L".aac" || ext == L".ogg") {
-        item->category = L"Music";
-    } else if (ext == L".pdf" || ext == L".doc" || ext == L".docx" || ext == L".txt" || ext == L".epub") {
-        item->category = L"Documents";
-    }
+    UpdateItemCategoryFromExt(item.get());
 
     // Timestamp
     SYSTEMTIME st;
@@ -2182,6 +2661,17 @@ int DownloadEngine::AddDownload(const std::wstring& url, const std::wstring& sav
     m_items.push_back(item);
     SaveDownloads();
     return item->id;
+}
+
+int DownloadEngine::AddLocalAudioExtraction(const std::wstring& sourceFilePath, const std::wstring& saveFolder,
+    const std::wstring& audioFormat, const std::wstring& audioBitrate) {
+    wchar_t* srcFn = PathFindFileNameW(sourceFilePath.c_str());
+    std::wstring normFmt = NormalizeAudioFormat(audioFormat);
+    std::wstring base = StripKnownMediaExtension(SanitizeFilename(srcFn ? srcFn : L"audio"));
+    if (base.empty()) base = L"audio";
+    std::wstring outFileName = base + L"." + GetAudioOutputExtension(normFmt);
+    return AddDownload(L"localfile://" + sourceFilePath, saveFolder, outFileName, L"Music",
+        L"", L"", L"", L"", false, 0, true, normFmt, audioBitrate);
 }
 
 void DownloadEngine::SetGlobalSpeedLimit(bool enabled, uint32_t kbps) {
@@ -2394,7 +2884,13 @@ void DownloadEngine::SaveDownloads() {
            << statusVal << L"\t"
            << EscapeField(item->dateAdded) << L"\t"
            << EscapeField(item->lastTryDate) << L"\t"
-           << EscapeField(connStr) << L"\r\n";
+           << EscapeField(connStr) << L"\t"
+           << EscapeField(item->audioUrl) << L"\t"
+           << (item->isDash ? 1 : 0) << L"\t"
+           << item->qualityHeight << L"\t"
+           << (item->audioOnly ? 1 : 0) << L"\t"
+           << EscapeField(item->audioFormat) << L"\t"
+           << EscapeField(item->audioBitrate) << L"\r\n";
         content += ss.str();
     }
 
@@ -2505,6 +3001,13 @@ void DownloadEngine::LoadDownloads() {
                     }
                 }
             }
+
+            if (tokens.size() >= 16) item->audioUrl = UnescapeField(tokens[15]);
+            if (tokens.size() >= 17) item->isDash = (_wtoi(tokens[16].c_str()) != 0);
+            if (tokens.size() >= 18) item->qualityHeight = _wtoi(tokens[17].c_str());
+            if (tokens.size() >= 19) item->audioOnly = (_wtoi(tokens[18].c_str()) != 0);
+            if (tokens.size() >= 20 && !tokens[19].empty()) item->audioFormat = NormalizeAudioFormat(UnescapeField(tokens[19]));
+            if (tokens.size() >= 21 && !tokens[20].empty()) item->audioBitrate = UnescapeField(tokens[20]);
 
             if (item->id > maxId) maxId = item->id;
             m_items.push_back(item);
