@@ -1,12 +1,136 @@
 #include "DownloadEngine.h"
 
-static std::wstring LocateFfmpeg() {
-    // 1. Current application directory
-    wchar_t exePath[MAX_PATH];
+static std::wstring GetAppDirectory() {
+    wchar_t exePath[MAX_PATH] = { 0 };
     GetModuleFileNameW(NULL, exePath, MAX_PATH);
     PathRemoveFileSpecW(exePath);
+    return exePath;
+}
+
+static void SetWinHttpTlsCompat(HINTERNET hSession) {
+    if (!hSession) return;
+    DWORD tls12_13 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if (!WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12_13, sizeof(tls12_13))) {
+        DWORD tls12 = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &tls12, sizeof(tls12));
+    }
+}
+
+static bool DownloadComponentFile(const std::wstring& url, const std::wstring& destPath) {
+    HINTERNET hSession = WinHttpOpen(L"TafimIDM/2.0",
+        WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+    if (!hSession) return false;
+
+    DWORD redirectAlways = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectAlways, sizeof(redirectAlways));
+    SetWinHttpTlsCompat(hSession);
+    WinHttpSetTimeouts(hSession, 15000, 30000, 60000, 120000);
+
+    URL_COMPONENTS uc = { 0 };
+    uc.dwStructSize = sizeof(uc);
+    std::vector<wchar_t> hostBuf(512, 0);
+    std::vector<wchar_t> pathBuf(4096, 0);
+    uc.lpszHostName = hostBuf.data();
+    uc.dwHostNameLength = (DWORD)hostBuf.size();
+    uc.lpszUrlPath = pathBuf.data();
+    uc.dwUrlPathLength = (DWORD)pathBuf.size();
+    if (!WinHttpCrackUrl(url.c_str(), (DWORD)url.length(), 0, &uc)) {
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    HINTERNET hConnect = WinHttpConnect(hSession, hostBuf.data(), uc.nPort, 0);
+    if (!hConnect) {
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", pathBuf.data(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+    if (!hRequest) {
+        WinHttpCloseHandle(hConnect);
+        WinHttpCloseHandle(hSession);
+        return false;
+    }
+
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectAlways, sizeof(redirectAlways));
+    bool ok = false;
+    if (WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) &&
+        WinHttpReceiveResponse(hRequest, NULL)) {
+        DWORD status = 0, stSz = sizeof(status);
+        WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &stSz, WINHTTP_NO_HEADER_INDEX);
+        if (status == 200) {
+            std::wstring tmpPath = destPath + L".tmp";
+            HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hFile != INVALID_HANDLE_VALUE) {
+                std::vector<char> buf(128 * 1024);
+                DWORD readBytes = 0;
+                uint64_t totalWritten = 0;
+                while (WinHttpReadData(hRequest, buf.data(), (DWORD)buf.size(), &readBytes) && readBytes > 0) {
+                    DWORD written = 0;
+                    WriteFile(hFile, buf.data(), readBytes, &written, NULL);
+                    totalWritten += written;
+                }
+                CloseHandle(hFile);
+                if (totalWritten > 100 * 1024) {
+                    ok = (MoveFileExW(tmpPath.c_str(), destPath.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE);
+                }
+                if (!ok) DeleteFileW(tmpPath.c_str());
+            }
+        }
+    }
+
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    return ok;
+}
+
+static bool FindFileRecursiveByName(const std::wstring& rootDir, const std::wstring& targetName, std::wstring& outPath) {
+    WIN32_FIND_DATAW ffd;
+    std::wstring search = rootDir + L"\\*";
+    HANDLE hFind = FindFirstFileW(search.c_str(), &ffd);
+    if (hFind == INVALID_HANDLE_VALUE) return false;
+    do {
+        if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) continue;
+        std::wstring full = rootDir + L"\\" + ffd.cFileName;
+        if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (FindFileRecursiveByName(full, targetName, outPath)) {
+                FindClose(hFind);
+                return true;
+            }
+        } else if (_wcsicmp(ffd.cFileName, targetName.c_str()) == 0) {
+            outPath = full;
+            FindClose(hFind);
+            return true;
+        }
+    } while (FindNextFileW(hFind, &ffd));
+    FindClose(hFind);
+    return false;
+}
+
+static void DeleteDirectoryRecursive(const std::wstring& dir) {
+    WIN32_FIND_DATAW ffd;
+    HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &ffd);
+    if (hFind != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(ffd.cFileName, L".") == 0 || wcscmp(ffd.cFileName, L"..") == 0) continue;
+            std::wstring full = dir + L"\\" + ffd.cFileName;
+            if (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                DeleteDirectoryRecursive(full);
+            } else {
+                DeleteFileW(full.c_str());
+            }
+        } while (FindNextFileW(hFind, &ffd));
+        FindClose(hFind);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+static std::wstring LocateFfmpegIfExists() {
+    // 1. Current application directory
     wchar_t localFfmpeg[MAX_PATH];
-    PathCombineW(localFfmpeg, exePath, L"ffmpeg.exe");
+    PathCombineW(localFfmpeg, GetAppDirectory().c_str(), L"ffmpeg.exe");
     if (GetFileAttributesW(localFfmpeg) != INVALID_FILE_ATTRIBUTES) {
         return localFfmpeg;
     }
@@ -52,7 +176,59 @@ static std::wstring LocateFfmpeg() {
         }
     }
 
-    // 4. Fallback to system PATH
+    return L"";
+}
+
+static std::mutex g_toolBootstrapMutex;
+
+static std::wstring LocateFfmpeg() {
+    std::wstring found = LocateFfmpegIfExists();
+    if (!found.empty()) return found;
+
+    std::lock_guard<std::mutex> lock(g_toolBootstrapMutex);
+    found = LocateFfmpegIfExists();
+    if (!found.empty()) return found;
+
+    std::wstring appDir = GetAppDirectory();
+    std::wstring targetFfmpeg = appDir + L"\\ffmpeg.exe";
+    std::wstring targetFfprobe = appDir + L"\\ffprobe.exe";
+
+    wchar_t tempDir[MAX_PATH] = { 0 };
+    if (GetTempPathW(MAX_PATH, tempDir) > 0) {
+        std::wstring zipPath = std::wstring(tempDir) + L"tafim_ffmpeg.zip";
+        std::wstring extDir = std::wstring(tempDir) + L"tafim_ffmpeg_ext";
+        DeleteDirectoryRecursive(extDir);
+        SHCreateDirectoryExW(NULL, extDir.c_str(), NULL);
+
+        if (DownloadComponentFile(L"https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip", zipPath)) {
+            std::wstring tarCmd = L"tar.exe -xf \"" + zipPath + L"\" -C \"" + extDir + L"\"";
+            STARTUPINFOW si = { sizeof(si) };
+            si.dwFlags = STARTF_USESHOWWINDOW;
+            si.wShowWindow = SW_HIDE;
+            PROCESS_INFORMATION pi = { 0 };
+            std::vector<wchar_t> cmdBuf(tarCmd.begin(), tarCmd.end());
+            cmdBuf.push_back(0);
+            if (CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+                WaitForSingleObject(pi.hProcess, 120000);
+                CloseHandle(pi.hProcess);
+                CloseHandle(pi.hThread);
+            }
+
+            std::wstring foundExe, foundProbe;
+            if (FindFileRecursiveByName(extDir, L"ffmpeg.exe", foundExe)) {
+                MoveFileExW(foundExe.c_str(), targetFfmpeg.c_str(), MOVEFILE_REPLACE_EXISTING);
+            }
+            if (FindFileRecursiveByName(extDir, L"ffprobe.exe", foundProbe)) {
+                MoveFileExW(foundProbe.c_str(), targetFfprobe.c_str(), MOVEFILE_REPLACE_EXISTING);
+            }
+        }
+        DeleteFileW(zipPath.c_str());
+        DeleteDirectoryRecursive(extDir);
+    }
+
+    if (GetFileAttributesW(targetFfmpeg.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return targetFfmpeg;
+    }
     return L"ffmpeg.exe";
 }
 
@@ -525,6 +701,20 @@ static std::wstring LocateYtDlp() {
         }
     }
 
+    std::wstring appYtDlp = GetAppDirectory() + L"\\yt-dlp.exe";
+    if (GetFileAttributesW(appYtDlp.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return appYtDlp;
+    }
+
+    std::lock_guard<std::mutex> lock(g_toolBootstrapMutex);
+    if (GetFileAttributesW(appYtDlp.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return appYtDlp;
+    }
+    DownloadComponentFile(L"https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", appYtDlp);
+    if (GetFileAttributesW(appYtDlp.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        return appYtDlp;
+    }
+
     return L"";
 }
 
@@ -623,8 +813,7 @@ private:
         DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
-        DWORD secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
+        SetWinHttpTlsCompat(hSession);
         WinHttpSetTimeouts(hSession, 15000, 20000, 30000, 30000);
 
         DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
@@ -729,7 +918,7 @@ private:
                 hSession = WinHttpOpen(actualUA.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
                 if (!hSession) return false;
                 WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-                WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
+                SetWinHttpTlsCompat(hSession);
                 WinHttpSetTimeouts(hSession, 15000, 20000, 30000, 30000);
                 continue;
             }
@@ -985,7 +1174,7 @@ private:
 
         wchar_t fullFilePath[MAX_PATH];
         PathCombineW(fullFilePath, m_item->savePath.c_str(), m_item->fileName.c_str());
-        CreateDirectoryW(m_item->savePath.c_str(), NULL);
+        SHCreateDirectoryExW(NULL, m_item->savePath.c_str(), NULL);
 
         std::wstring videoTemp = std::wstring(fullFilePath) + L".video.tmp";
         std::wstring audioTemp = std::wstring(fullFilePath) + L".audio.tmp";
@@ -1227,7 +1416,7 @@ private:
         }
         m_item->totalBytes = srcSize;
 
-        CreateDirectoryW(m_item->savePath.c_str(), NULL);
+        SHCreateDirectoryExW(NULL, m_item->savePath.c_str(), NULL);
         std::wstring outExt = GetAudioOutputExtension(fmt);
         std::wstring baseName = StripKnownMediaExtension(SanitizeFilename(m_item->fileName));
         if (IsGenericMediaFilename(baseName)) {
@@ -1300,7 +1489,7 @@ private:
         }
         m_item->fileName = baseName + L"." + outExt;
 
-        CreateDirectoryW(m_item->savePath.c_str(), NULL);
+        SHCreateDirectoryExW(NULL, m_item->savePath.c_str(), NULL);
         wchar_t fullFilePath[MAX_PATH];
         PathCombineW(fullFilePath, m_item->savePath.c_str(), m_item->fileName.c_str());
 
@@ -1455,10 +1644,28 @@ private:
                 wcscpy_s(fullOut, tpl);
             }
         }
-        CreateDirectoryW(m_item->savePath.c_str(), NULL);
+        SHCreateDirectoryExW(NULL, m_item->savePath.c_str(), NULL);
 
+        if (LocateFfmpegIfExists().empty()) {
+            m_item->connections[0].status = L"Downloading ffmpeg component (first-time setup)...";
+            if (m_callback) m_callback->OnProgress(m_item->id);
+        }
+        std::wstring ffmpeg = LocateFfmpeg();
+        std::wstring ffmpegDir;
+        if (ffmpeg.find(L'\\') != std::wstring::npos) {
+            wchar_t fDir[MAX_PATH];
+            wcscpy_s(fDir, ffmpeg.c_str());
+            PathRemoveFileSpecW(fDir);
+            ffmpegDir = fDir;
+        }
+        std::wstring ffmpegArg = !ffmpegDir.empty() ? (L" --ffmpeg-location \"" + ffmpegDir + L"\"") : L"";
+
+        m_item->connections[0].status = L"Preparing extractor (yt-dlp)...";
+        if (m_callback) m_callback->OnProgress(m_item->id);
         std::wstring ytdlp = LocateYtDlp();
         std::wstring toolPrefix = !ytdlp.empty() ? (L"\"" + ytdlp + L"\"") : L"yt-dlp";
+        m_item->connections[0].status = audioMode ? L"Connecting (Audio Extractor)..." : L"Connecting (DASH Video+Audio)...";
+        if (m_callback) m_callback->OnProgress(m_item->id);
         std::wstring extraHdrs;
         if (!m_item->userAgent.empty()) {
             extraHdrs += L" --user-agent \"" + m_item->userAgent + L"\"";
@@ -1476,16 +1683,6 @@ private:
                 extraHdrs += L" --cookies \"" + cookieTempFile + L"\"";
             }
         }
-
-        std::wstring ffmpeg = LocateFfmpeg();
-        std::wstring ffmpegDir;
-        if (ffmpeg.find(L'\\') != std::wstring::npos) {
-            wchar_t fDir[MAX_PATH];
-            wcscpy_s(fDir, ffmpeg.c_str());
-            PathRemoveFileSpecW(fDir);
-            ffmpegDir = fDir;
-        }
-        std::wstring ffmpegArg = !ffmpegDir.empty() ? (L" --ffmpeg-location \"" + ffmpegDir + L"\"") : L"";
 
         std::wstring cmd;
         if (audioMode) {
@@ -1855,8 +2052,7 @@ private:
         DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
-        DWORD secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-        WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
+        SetWinHttpTlsCompat(hSession);
         WinHttpSetTimeouts(hSession, 15000, 20000, 30000, 30000);
 
         DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
@@ -1956,7 +2152,7 @@ private:
                 hSession = WinHttpOpen(actualUA.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
                 if (!hSession) break;
                 WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-                WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
+                SetWinHttpTlsCompat(hSession);
                 WinHttpSetTimeouts(hSession, 15000, 20000, 30000, 30000);
                 continue;
             }
@@ -2122,7 +2318,7 @@ private:
         // Ensure target directory exists
         wchar_t fullFilePath[MAX_PATH];
         PathCombineW(fullFilePath, m_item->savePath.c_str(), m_item->fileName.c_str());
-        CreateDirectoryW(m_item->savePath.c_str(), NULL);
+        SHCreateDirectoryExW(NULL, m_item->savePath.c_str(), NULL);
 
         // Determine connections count
         // Google Drive, YouTube, Cloud/ChatGPT, and servers without ranges MUST use 1 reliable sequential stream
@@ -2450,8 +2646,7 @@ private:
             DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
             WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 
-            DWORD secureProtocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
-            WinHttpSetOption(hSession, WINHTTP_OPTION_SECURE_PROTOCOLS, &secureProtocols, sizeof(secureProtocols));
+            SetWinHttpTlsCompat(hSession);
             WinHttpSetTimeouts(hSession, 15000, 20000, 30000, 30000);
 
             HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), port, 0);

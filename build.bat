@@ -17,7 +17,7 @@ cd ..
 if errorlevel 1 goto error
 
 echo [2/5] Compiling Native Tafim.exe...
-cl.exe /O2 /Oi /GL /MD /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE /I src ^
+cl.exe /O2 /Oi /GL /MT /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE /I src ^
     /Fo:build\ ^
     src\main.cpp src\MainWindow.cpp src\DownloadPopup.cpp src\DownloadEngine.cpp src\SegmentBar.cpp ^
     build\app.res ^
@@ -29,7 +29,7 @@ if errorlevel 1 goto error
 copy /Y build\Tafim.exe build\IDMan.exe >nul
 
 echo [3/5] Compiling Native Uninstall.exe...
-cl.exe /O2 /Oi /GL /MD /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE /I src ^
+cl.exe /O2 /Oi /GL /MT /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE /I src ^
     /Fo:build\ ^
     src\uninstaller.cpp ^
     /Fe:build\Uninstall.exe ^
@@ -39,7 +39,7 @@ cl.exe /O2 /Oi /GL /MD /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE /I src ^
 if errorlevel 1 goto error
 
 echo [4/5] Compiling Native TafimHost.exe (Browser Native Messaging Host)...
-cl.exe /O2 /Oi /GL /MD /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE /I src ^
+cl.exe /O2 /Oi /GL /MT /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE /I src ^
     /Fo:build\ ^
     src\TafimHost.cpp ^
     /Fe:build\TafimHost.exe ^
@@ -52,7 +52,7 @@ echo [5/5] Compiling Native Setup_Tafim.exe (Self-Contained Standalone Installer
 rc.exe /fo "build\installer.res" src\installer.rc
 if errorlevel 1 goto error
 
-cl.exe /O2 /Oi /GL /MD /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE /I src ^
+cl.exe /O2 /Oi /GL /MT /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE /I src ^
     /Fo:build\ ^
     src\installer.cpp ^
     build\installer.res ^

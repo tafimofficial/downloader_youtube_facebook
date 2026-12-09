@@ -80,6 +80,20 @@ static void CopyDirectoryRecursive(const std::wstring& src, const std::wstring& 
 #define IDR_EXT_YT_BRIDGE    213
 #define IDR_EXT_FB_BRIDGE    214
 
+static void StopRunningTafimInstances() {
+    const wchar_t* cmd = L"taskkill /F /IM Tafim.exe /IM IDMan.exe /IM TafimHost.exe";
+    STARTUPINFOW si = { sizeof(si) };
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = { 0 };
+    std::vector<wchar_t> buf(cmd, cmd + wcslen(cmd) + 1);
+    if (CreateProcessW(NULL, buf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 3000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+}
+
 static bool ExtractResourceToFile(int resId, LPCWSTR resType, const std::wstring& outputPath) {
     HRSRC hRes = FindResourceW(NULL, MAKEINTRESOURCEW(resId), resType);
     if (!hRes) return false;
@@ -92,7 +106,7 @@ static bool ExtractResourceToFile(int resId, LPCWSTR resType, const std::wstring
     wchar_t dir[MAX_PATH];
     wcscpy_s(dir, outputPath.c_str());
     PathRemoveFileSpecW(dir);
-    CreateDirectoryW(dir, NULL);
+    SHCreateDirectoryExW(NULL, dir, NULL);
 
     HANDLE hFile = CreateFileW(outputPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) return false;
@@ -126,7 +140,13 @@ static void PerformInstallation(HWND hWnd) {
     SetWindowTextW(g_hStatus, L"Creating installation directories...");
     SendMessage(g_hProgress, PBM_SETPOS, 20, 0);
 
-    CreateDirectoryW(installDir, NULL);
+    StopRunningTafimInstances();
+    int dirRes = SHCreateDirectoryExW(NULL, installDir, NULL);
+    if (dirRes != ERROR_SUCCESS && dirRes != ERROR_ALREADY_EXISTS && dirRes != ERROR_FILE_EXISTS) {
+        MessageBoxW(hWnd, L"Could not create the destination folder. Please choose another location.", L"Setup Error", MB_OK | MB_ICONERROR);
+        EnableWindow(g_hBtnInstall, TRUE);
+        return;
+    }
 
     // Source directory (where Setup_Tafim.exe is running from)
     wchar_t currentExe[MAX_PATH];
@@ -173,10 +193,10 @@ static void PerformInstallation(HWND hWnd) {
 
     wchar_t dstExt[MAX_PATH];
     PathCombineW(dstExt, installDir, L"extension");
-    CreateDirectoryW(dstExt, NULL);
+    SHCreateDirectoryExW(NULL, dstExt, NULL);
     wchar_t dstIcons[MAX_PATH];
     PathCombineW(dstIcons, dstExt, L"icons");
-    CreateDirectoryW(dstIcons, NULL);
+    SHCreateDirectoryExW(NULL, dstIcons, NULL);
 
     wchar_t fManifest[MAX_PATH], fBg[MAX_PATH], fContent[MAX_PATH], fCss[MAX_PATH], fPopHtml[MAX_PATH], fPopJs[MAX_PATH];
     wchar_t fI16[MAX_PATH], fI48[MAX_PATH], fI128[MAX_PATH], fYtBridge[MAX_PATH], fFbBridge[MAX_PATH];
@@ -210,7 +230,7 @@ static void PerformInstallation(HWND hWnd) {
         CopyDirectoryRecursive(srcExt, dstExt);
     }
 
-    // Write full path to TafimHost.exe in com.tafim.downloader.json
+    // Write full path to TafimHost.exe in com.tafim.downloader.json (plain UTF-8 without BOM)
     wchar_t hostJsonPath[MAX_PATH];
     PathCombineW(hostJsonPath, dstExt, L"com.tafim.downloader.json");
     std::wstring hostExeEscaped = dstHost;
@@ -220,23 +240,31 @@ static void PerformInstallation(HWND hWnd) {
         else escapedPath += c;
     }
     std::wstring jsonContent = L"{\n  \"name\": \"com.tafim.downloader\",\n  \"description\": \"Tafim Internet Download Manager Host\",\n  \"path\": \"" + escapedPath + L"\",\n  \"type\": \"stdio\",\n  \"allowed_origins\": [ \"chrome-extension://*/*\" ]\n}\n";
-    FILE* fp = NULL;
-    _wfopen_s(&fp, hostJsonPath, L"w, ccs=UTF-8");
-    if (fp) {
-        fputws(jsonContent.c_str(), fp);
-        fclose(fp);
+    int utf8Len = WideCharToMultiByte(CP_UTF8, 0, jsonContent.c_str(), -1, NULL, 0, NULL, NULL);
+    if (utf8Len > 1) {
+        std::string utf8Json(utf8Len - 1, '\0');
+        WideCharToMultiByte(CP_UTF8, 0, jsonContent.c_str(), -1, &utf8Json[0], utf8Len - 1, NULL, NULL);
+        HANDLE hJson = CreateFileW(hostJsonPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hJson != INVALID_HANDLE_VALUE) {
+            DWORD written = 0;
+            WriteFile(hJson, utf8Json.data(), (DWORD)utf8Json.size(), &written, NULL);
+            CloseHandle(hJson);
+        }
     }
 
-    // Register Native Messaging Host in Windows Registry for Chrome & Edge
-    HKEY hChromeKey;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Google\\Chrome\\NativeMessagingHosts\\com.tafim.downloader", 0, NULL, 0, KEY_SET_VALUE, NULL, &hChromeKey, NULL) == ERROR_SUCCESS) {
-        RegSetValueExW(hChromeKey, NULL, 0, REG_SZ, (const BYTE*)hostJsonPath, (DWORD)((wcslen(hostJsonPath) + 1) * sizeof(wchar_t)));
-        RegCloseKey(hChromeKey);
-    }
-    HKEY hEdgeKey;
-    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.tafim.downloader", 0, NULL, 0, KEY_SET_VALUE, NULL, &hEdgeKey, NULL) == ERROR_SUCCESS) {
-        RegSetValueExW(hEdgeKey, NULL, 0, REG_SZ, (const BYTE*)hostJsonPath, (DWORD)((wcslen(hostJsonPath) + 1) * sizeof(wchar_t)));
-        RegCloseKey(hEdgeKey);
+    // Register Native Messaging Host in Windows Registry for Chrome, Edge, Brave, and Chromium
+    const wchar_t* regPaths[] = {
+        L"Software\\Google\\Chrome\\NativeMessagingHosts\\com.tafim.downloader",
+        L"Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.tafim.downloader",
+        L"Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\com.tafim.downloader",
+        L"Software\\Chromium\\NativeMessagingHosts\\com.tafim.downloader"
+    };
+    for (const wchar_t* regSub : regPaths) {
+        HKEY hBrowserKey;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, regSub, 0, NULL, 0, KEY_SET_VALUE, NULL, &hBrowserKey, NULL) == ERROR_SUCCESS) {
+            RegSetValueExW(hBrowserKey, NULL, 0, REG_SZ, (const BYTE*)hostJsonPath, (DWORD)((wcslen(hostJsonPath) + 1) * sizeof(wchar_t)));
+            RegCloseKey(hBrowserKey);
+        }
     }
 
     // 6. Shortcuts
@@ -255,7 +283,7 @@ static void PerformInstallation(HWND hWnd) {
     if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROGRAMS, NULL, 0, startMenuPath))) {
         wchar_t tafimMenuFolder[MAX_PATH];
         PathCombineW(tafimMenuFolder, startMenuPath, L"Tafim");
-        CreateDirectoryW(tafimMenuFolder, NULL);
+        SHCreateDirectoryExW(NULL, tafimMenuFolder, NULL);
         wchar_t startLnk[MAX_PATH];
         PathCombineW(startLnk, tafimMenuFolder, L"Tafim Internet Download Manager.lnk");
         CreateShortcut(dstTafim, startLnk, L"Tafim Internet Download Manager", L"");
@@ -293,6 +321,15 @@ static void PerformInstallation(HWND hWnd) {
         RegSetValueExW(hUninstKey, L"UninstallString", 0, REG_SZ, (const BYTE*)uninstCmd.c_str(), (DWORD)((uninstCmd.length() + 1) * sizeof(wchar_t)));
         RegSetValueExW(hUninstKey, L"InstallLocation", 0, REG_SZ, (const BYTE*)installDir, (DWORD)((wcslen(installDir) + 1) * sizeof(wchar_t)));
         RegCloseKey(hUninstKey);
+    }
+
+    if (GetFileAttributesW(dstTafim) == INVALID_FILE_ATTRIBUTES) {
+        MessageBoxW(hWnd,
+            L"Failed to extract Tafim.exe to the destination folder.\nPlease try choosing another folder or running Setup as Administrator.",
+            L"Setup Error",
+            MB_OK | MB_ICONERROR);
+        EnableWindow(g_hBtnInstall, TRUE);
+        return;
     }
 
     SendMessage(g_hProgress, PBM_SETPOS, 100, 0);
