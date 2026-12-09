@@ -228,12 +228,15 @@
     let bestAudioStream = tabCapturedAudioItems.length > 0 ? tabCapturedAudioItems[0] : null;
     let targetUrl = '';
     let audioStreamUrl = '';
+    const socialPageUrl = getSocialVideoPageUrl(mediaEl);
 
     if (mediaEl && mediaEl.tagName === 'AUDIO' && directSrc) {
       targetUrl = directSrc;
     } else if (tabCapturedAudioUrl) {
       targetUrl = tabCapturedAudioUrl;
       audioStreamUrl = tabCapturedAudioUrl;
+    } else if (socialPageUrl) {
+      targetUrl = socialPageUrl;
     } else if (isSupportedWebMediaSite()) {
       targetUrl = window.location.href;
     } else if (tabCapturedMedia.length > 0 && tabCapturedMedia[0].url) {
@@ -360,22 +363,53 @@
     }));
   }
 
+  function getSocialVideoPageUrl(mediaEl) {
+    const href = window.location.href;
+    const h = window.location.hostname.toLowerCase();
+    if (h.includes('facebook.com') || h.includes('fb.watch') || h.includes('fb.com')) {
+      const lower = href.toLowerCase();
+      if (lower.includes('/watch') || lower.includes('/reel/') || lower.includes('/videos/') ||
+          lower.includes('fb.watch/') || lower.includes('/share/r/') || lower.includes('/share/v/') ||
+          lower.includes('story.php') || lower.includes('permalink.php')) {
+        return href;
+      }
+      if (mediaEl && typeof mediaEl.closest === 'function') {
+        const card = mediaEl.closest('[role="article"], [data-pagelet], .x1yztbdb, .x1lliihq');
+        if (card) {
+          const link = card.querySelector('a[href*="/videos/"], a[href*="/reel/"], a[href*="/watch/?v="], a[href*="/watch?v="]');
+          if (link && link.href) {
+            return link.href.split('&__cft__')[0];
+          }
+        }
+      }
+      return '';
+    }
+    if (isSupportedWebMediaSite()) {
+      return href;
+    }
+    return '';
+  }
+
   function uniqueGenericQualities(items) {
-    const byHeight = new Map();
+    const byKey = new Map();
     for (const item of items) {
-      if (!item) continue;
+      if (!item || !item.url) continue;
       const height = item.height || parseQualityHeight(item.quality);
-      if (!height || height <= 0) continue;
-      if (!byHeight.has(height)) {
-        byHeight.set(height, {
+      const key = (height && height > 0) ? ('h:' + height) : ('u:' + item.url.split('?')[0]);
+      if (!byKey.has(key)) {
+        const container = (item.container || 'MP4 file').includes('WebM') ? 'WebM file' : 'MP4 file';
+        const quality = (height && height > 0)
+          ? (height >= 720 ? `quality ${height}p HD` : `quality ${height}p`)
+          : (item.quality || 'quality HD');
+        byKey.set(key, {
           ...item,
-          height: height,
-          container: (item.container || 'MP4 file').includes('WebM') ? 'WebM file' : 'MP4 file',
-          quality: height >= 720 ? `quality ${height}p HD` : `quality ${height}p`
+          height: height || 0,
+          container,
+          quality
         });
       }
     }
-    return Array.from(byHeight.values()).sort((a, b) => b.height - a.height);
+    return Array.from(byKey.values()).sort((a, b) => (b.height || 0) - (a.height || 0));
   }
 
   // 3. Floating Bar & Resolution Dropdown Menu
@@ -557,9 +591,8 @@
         } else {
           const combined = [];
           for (const cm of tabCapturedMedia) {
-            if (!cm) continue;
-            const height = cm.height || parseQualityHeight(cm.quality);
-            if (height) combined.push(cm);
+            if (!cm || !cm.url) continue;
+            combined.push(cm);
           }
           unique = uniqueGenericQualities(combined);
 
@@ -577,10 +610,26 @@
                 audioUrl: tabCapturedAudioUrl || '',
                 isDash: !!tabCapturedAudioUrl,
                 container: 'MP4 file',
-                quality: 'quality original',
+                quality: video.videoHeight > 0 ? `quality ${video.videoHeight}p` : 'quality original',
                 sizeStr: '',
-                height: 0
+                height: video.videoHeight || 0
               }];
+            }
+          }
+
+          const socialVideoUrl = getSocialVideoPageUrl(video);
+          if (socialVideoUrl && !unique.some(u => u.url === socialVideoUrl)) {
+            if (unique.length === 0) {
+              unique.push({
+                url: socialVideoUrl,
+                audioUrl: '',
+                isDash: false,
+                container: 'MP4 file',
+                quality: 'quality Best HD',
+                sizeStr: '',
+                height: 0,
+                pageUrlOverride: socialVideoUrl
+              });
             }
           }
         }
@@ -621,7 +670,8 @@
             sendToTafim(getYouTubeWatchUrl(), finalName, '', false, height, false, '', '');
           } else {
             const chosenAudio = item.audioUrl || tabCapturedAudioUrl || '';
-            sendToTafim(item.url, finalName, chosenAudio, item.isDash || !!chosenAudio, height, false, '', '');
+            const pageOverride = item.pageUrlOverride || getSocialVideoPageUrl(video) || '';
+            sendToTafim(item.url, finalName, chosenAudio, item.isDash || !!chosenAudio, height, false, '', '', pageOverride);
           }
         });
 
@@ -652,8 +702,9 @@
 
             const baseTitle = getCleanBaseTitle('audio');
             const finalName = `${baseTitle}.${opt.audioFormat}`;
+            const pageOverride = getSocialVideoPageUrl(video) || '';
             showToast(`Sending ${opt.audioFormat.toUpperCase()} audio to Tafim...`, '#7c3aed');
-            sendToTafim(opt.url, finalName, opt.audioUrl || '', false, 0, true, opt.audioFormat, opt.audioBitrate || '320');
+            sendToTafim(opt.url, finalName, opt.audioUrl || '', false, 0, true, opt.audioFormat, opt.audioBitrate || '320', pageOverride);
           });
 
           itemsList.appendChild(row);
@@ -699,9 +750,15 @@
         sendToTafim(getYouTubeWatchUrl(), baseTitle + '.mp4', '', false, 0, false, '', '');
       } else if (tabCapturedMedia.length > 0 && tabCapturedMedia[0].url) {
         const target = tabCapturedMedia[0];
-        sendToTafim(target.url, baseTitle + '.mp4', target.audioUrl || tabCapturedAudioUrl || '', true, target.height || parseQualityHeight(target.quality), false, '', '');
+        const pageOverride = getSocialVideoPageUrl(video) || '';
+        sendToTafim(target.url, baseTitle + '.mp4', target.audioUrl || tabCapturedAudioUrl || '', true, target.height || parseQualityHeight(target.quality), false, '', '', pageOverride);
       } else {
-        showToast('No media stream available yet. Play video for 2s.', '#e67e22');
+        const socialVideoUrl = getSocialVideoPageUrl(video);
+        if (socialVideoUrl) {
+          sendToTafim(socialVideoUrl, baseTitle + '.mp4', '', false, 0, false, '', '', socialVideoUrl);
+        } else {
+          showToast('No media stream available yet. Play video for 2s.', '#e67e22');
+        }
       }
     });
 
@@ -713,12 +770,13 @@
     });
   }
 
-  function sendToTafim(url, filename, audioUrl, isDash, qualityHeight, audioOnly, audioFormat, audioBitrate) {
+  function sendToTafim(url, filename, audioUrl, isDash, qualityHeight, audioOnly, audioFormat, audioBitrate, pageUrlOverride) {
     if (!url) {
       showToast('No media stream URL available', '#e74c3c');
       return;
     }
 
+    const effectivePageUrl = pageUrlOverride || window.location.href;
     showToast('Sending to Tafim...', '#1e90ff');
 
     const tryDirectHttp = () => {
@@ -730,7 +788,7 @@
           audioUrl: audioUrl || '',
           isDash: !audioOnly && (!!isDash || !!audioUrl),
           filename: filename,
-          pageUrl: window.location.href,
+          pageUrl: effectivePageUrl,
           userAgent: navigator.userAgent,
           cookies: document.cookie || '',
           qualityHeight: audioOnly ? 0 : (qualityHeight || 0),
@@ -760,7 +818,7 @@
           audioUrl: audioUrl || '',
           isDash: !audioOnly && (!!isDash || !!audioUrl),
           filename: filename,
-          pageUrl: window.location.href,
+          pageUrl: effectivePageUrl,
           userAgent: navigator.userAgent,
           cookies: document.cookie || '',
           qualityHeight: audioOnly ? 0 : (qualityHeight || 0),

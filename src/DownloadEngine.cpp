@@ -132,6 +132,17 @@ static bool IsYouTubeWatchUrl(const std::wstring& url) {
             u.find(L"youtube.com/live") != std::wstring::npos);
 }
 
+static bool IsSpecificFacebookVideoUrl(const std::wstring& url) {
+    std::wstring u = url;
+    std::transform(u.begin(), u.end(), u.begin(), ::towlower);
+    return (u.find(L"fb.watch/") != std::wstring::npos ||
+            ((u.find(L"facebook.com/") != std::wstring::npos || u.find(L"fb.com/") != std::wstring::npos) &&
+             (u.find(L"/watch") != std::wstring::npos || u.find(L"/reel/") != std::wstring::npos ||
+              u.find(L"/videos/") != std::wstring::npos || u.find(L"/share/") != std::wstring::npos ||
+              u.find(L"story.php") != std::wstring::npos || u.find(L"permalink.php") != std::wstring::npos ||
+              u.find(L"v=") != std::wstring::npos)));
+}
+
 static bool IsWebVideoPageUrl(const std::wstring& url) {
     std::wstring u = url;
     std::transform(u.begin(), u.end(), u.begin(), ::towlower);
@@ -152,6 +163,15 @@ static bool IsWebVideoPageUrl(const std::wstring& url) {
            u.find(L"mixcloud.com/") != std::wstring::npos ||
            u.find(L"audiomack.com/") != std::wstring::npos ||
            u.find(L"twitch.tv/") != std::wstring::npos;
+}
+
+static bool IsFallbackExtractablePageUrl(const std::wstring& url) {
+    std::wstring u = url;
+    std::transform(u.begin(), u.end(), u.begin(), ::towlower);
+    if (u.find(L"facebook.com/") != std::wstring::npos || u.find(L"fb.com/") != std::wstring::npos || u.find(L"fb.watch/") != std::wstring::npos) {
+        return IsSpecificFacebookVideoUrl(url);
+    }
+    return IsWebVideoPageUrl(url);
 }
 
 static bool IsGoogleVideoUrl(const std::wstring& url) {
@@ -963,6 +983,14 @@ private:
         }
 
         if (!vSuccess) {
+            DeleteFileW(videoTemp.c_str());
+            DeleteFileW(audioTemp.c_str());
+            if (!m_item->referer.empty() && IsFallbackExtractablePageUrl(m_item->referer)) {
+                m_item->isDash = false;
+                m_item->audioUrl.clear();
+                RunYtDlpDownload(m_item->referer);
+                return;
+            }
             m_item->status = DownloadStatus::Error;
             if (m_callback) m_callback->OnFinished(m_item->id, false, L"Failed to download video stream");
             m_isRunning = false;
@@ -1208,7 +1236,7 @@ private:
         // If direct CDN audio stream failed/expired and we have a supported web page referer (e.g. Facebook), fallback to yt-dlp
         if (!dlOk) {
             DeleteFileW(tempPath.c_str());
-            if (!m_item->referer.empty() && IsWebVideoPageUrl(m_item->referer)) {
+            if (!m_item->referer.empty() && IsFallbackExtractablePageUrl(m_item->referer)) {
                 RunYtDlpDownload(m_item->referer);
                 return;
             }

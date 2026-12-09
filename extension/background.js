@@ -370,21 +370,51 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
     let ct = '';
     if (details.responseHeaders) {
       for (const h of details.responseHeaders) {
-        if (h.name.toLowerCase() === 'content-type') {
+        const hName = h.name.toLowerCase();
+        if (hName === 'content-type') {
           ct = h.value.toLowerCase();
-          break;
+        } else if (hName === 'content-length' && bytes === 0) {
+          const cl = parseInt(h.value, 10);
+          if (!isNaN(cl) && cl > 0) {
+            bytes = cl;
+            sizeStr = (bytes / (1024 * 1024)).toFixed(1) + ' MB';
+          }
         }
       }
     }
-    if (ct.startsWith('audio/') || url.includes('&mime=audio') || url.includes('/audio/')) {
-      isAudio = true;
-      mime = ct || 'audio/mp4';
-    } else if (ct.startsWith('video/') || url.includes('.mp4') || url.includes('bytestart=') || url.includes('/v/t')) {
-      isVideo = true;
-      isDash = true; // Modern Facebook videos use DASH separate audio
-      container = 'MP4 file';
-      quality = 'quality HD';
-      mime = ct || 'video/mp4';
+
+    const uLower = url.toLowerCase();
+    const isNonMedia = ct.startsWith('image/') || ct.startsWith('text/') ||
+      ct.includes('javascript') || ct.includes('json') || ct.includes('font/') ||
+      uLower.includes('.jpg') || uLower.includes('.jpeg') || uLower.includes('.png') ||
+      uLower.includes('.webp') || uLower.includes('.gif') || uLower.includes('.css') || uLower.includes('.js');
+
+    if (!isNonMedia) {
+      let efgTag = '';
+      try {
+        const u = new URL(url);
+        const efg = u.searchParams.get('efg');
+        if (efg) {
+          efgTag = atob(efg.replace(/-/g, '+').replace(/_/g, '/')).toLowerCase();
+        }
+      } catch (_) {}
+
+      const efgIsAudio = efgTag.includes('audio') && !efgTag.includes('video');
+      const resMatch = efgTag.match(/(\d{3,4})\s*p/);
+      if (resMatch) {
+        height = parseInt(resMatch[1], 10);
+      }
+
+      if (ct.startsWith('audio/') || url.includes('&mime=audio') || url.includes('/audio/') || efgIsAudio) {
+        isAudio = true;
+        mime = ct.startsWith('audio/') ? ct : 'audio/mp4';
+      } else if (ct.startsWith('video/') || uLower.includes('.mp4') || uLower.includes('bytestart=')) {
+        isVideo = true;
+        isDash = !efgTag.includes('progressive');
+        container = ct.includes('webm') ? 'WebM file' : 'MP4 file';
+        quality = height > 0 ? (height >= 720 ? `quality ${height}p HD` : `quality ${height}p`) : 'quality HD';
+        mime = ct || 'video/mp4';
+      }
     }
   }
   // 3. Generic video/audio content types
@@ -536,7 +566,7 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
       audioUrl = capturedAudioByTab.get(details.tabId).url;
     }
 
-    const mediaKey = (height > 0) ? ('h:' + height) : (itag ? ('itag:' + itag) : streamUrl);
+    const mediaKey = (height > 0) ? ('h:' + height) : (itag ? ('itag:' + itag) : ('url:' + streamUrl.split('?')[0]));
     if (!tabMedia.has(mediaKey)) {
       const mediaItem = {
         url: streamUrl,

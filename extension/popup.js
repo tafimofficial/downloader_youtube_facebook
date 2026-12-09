@@ -5,6 +5,7 @@ document.addEventListener('DOMContentLoaded', () => {
   const chkDownloads = document.getElementById('chkDownloads');
   const chkVideo = document.getElementById('chkVideo');
   const selAudioFmt = document.getElementById('selAudioFmt');
+  const btnDownloadPageVideo = document.getElementById('btnDownloadPageVideo');
   const btnDownloadPageAudio = document.getElementById('btnDownloadPageAudio');
   const streamsList = document.getElementById('streamsList');
   const feedbackEl = document.getElementById('popupFeedback');
@@ -96,6 +97,33 @@ document.addEventListener('DOMContentLoaded', () => {
   function renderStreams() {
     streamsList.innerHTML = '';
 
+    for (const v of tabMedia) {
+      const row = document.createElement('div');
+      row.className = 'stream-item';
+      const lbl = document.createElement('span');
+      lbl.className = 'stream-label';
+      const sz = v.sizeStr ? ` (${v.sizeStr})` : '';
+      lbl.textContent = `▶ ${v.container || 'MP4'} - ${v.quality || 'HD'}${sz}`;
+      const btn = document.createElement('button');
+      btn.className = 'stream-dl-btn';
+      btn.textContent = 'MP4';
+      btn.addEventListener('click', () => {
+        const base = cleanTitle(activeTab?.title, 'video');
+        const chosenAudio = v.audioUrl || tabAudioUrl || '';
+        dispatchDownload({
+          url: v.url,
+          audioUrl: chosenAudio,
+          isDash: v.isDash || !!chosenAudio,
+          qualityHeight: v.height || 0,
+          filename: `${base}.mp4`,
+          audioOnly: false
+        });
+      });
+      row.appendChild(lbl);
+      row.appendChild(btn);
+      streamsList.appendChild(row);
+    }
+
     for (const a of tabAudioItems) {
       const row = document.createElement('div');
       row.className = 'stream-item';
@@ -129,7 +157,7 @@ document.addEventListener('DOMContentLoaded', () => {
       row.className = 'stream-item';
       const lbl = document.createElement('span');
       lbl.className = 'stream-label';
-      lbl.textContent = `▶ ${firstVid.quality || 'Video stream'} (Extract audio)`;
+      lbl.textContent = `♪ ${firstVid.quality || 'Video stream'} (Extract audio)`;
       const btn = document.createElement('button');
       btn.className = 'stream-dl-btn is-audio';
       btn.textContent = selAudioFmt.value.toUpperCase();
@@ -154,6 +182,7 @@ document.addEventListener('DOMContentLoaded', () => {
   chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
     activeTab = tabs && tabs[0] ? tabs[0] : null;
     if (!activeTab) {
+      btnDownloadPageVideo.disabled = true;
       btnDownloadPageAudio.disabled = true;
       return;
     }
@@ -164,13 +193,46 @@ document.addEventListener('DOMContentLoaded', () => {
         tabAudioItems = Array.isArray(resp.audioItems) ? resp.audioItems : [];
         tabAudioUrl = resp.audio || '';
       }
-      const canDownload = isSupportedPageUrl(activeTab.url) || tabAudioItems.length > 0 || tabMedia.length > 0 || !!tabAudioUrl;
-      btnDownloadPageAudio.disabled = !canDownload;
-      if (!canDownload) {
+      const canDownloadAudio = isSupportedPageUrl(activeTab.url) || tabAudioItems.length > 0 || tabMedia.length > 0 || !!tabAudioUrl;
+      const canDownloadVideo = isSupportedPageUrl(activeTab.url) || tabMedia.length > 0;
+      btnDownloadPageAudio.disabled = !canDownloadAudio;
+      btnDownloadPageVideo.disabled = !canDownloadVideo;
+      if (!canDownloadAudio && !canDownloadVideo) {
         setFeedback('Open YouTube, Facebook, SoundCloud, or play media.');
       }
       renderStreams();
     });
+  });
+
+  btnDownloadPageVideo.addEventListener('click', () => {
+    if (!activeTab) return;
+    const base = cleanTitle(activeTab.title, 'video');
+    const tabUrlLower = (activeTab.url || '').toLowerCase();
+    const isYtTab = tabUrlLower.includes('youtube.com') || tabUrlLower.includes('youtu.be');
+    if (isYtTab) {
+      dispatchDownload({
+        url: activeTab.url,
+        filename: `${base}.mp4`,
+        audioOnly: false
+      });
+    } else if (tabMedia.length > 0) {
+      const target = tabMedia[0];
+      const chosenAudio = target.audioUrl || tabAudioUrl || '';
+      dispatchDownload({
+        url: target.url,
+        audioUrl: chosenAudio,
+        isDash: target.isDash || !!chosenAudio,
+        qualityHeight: target.height || 0,
+        filename: `${base}.mp4`,
+        audioOnly: false
+      });
+    } else if (isSupportedPageUrl(activeTab.url)) {
+      dispatchDownload({
+        url: activeTab.url,
+        filename: `${base}.mp4`,
+        audioOnly: false
+      });
+    }
   });
 
   btnDownloadPageAudio.addEventListener('click', () => {
