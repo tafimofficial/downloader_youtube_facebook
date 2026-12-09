@@ -56,24 +56,25 @@ static std::wstring LocateFfmpeg() {
     return L"ffmpeg.exe";
 }
 
-static bool MergeDashStreams(const std::wstring& videoPath, const std::wstring& audioPath, const std::wstring& outputPath) {
+static bool MergeDashStreams(const std::wstring& videoPath, const std::wstring& audioPath, const std::wstring& outputPath, bool allowVideoOnlyFallback = true) {
     std::wstring ffmpeg = LocateFfmpeg();
 
-    // Strategy 1: Fast direct stream copy (no transcoding, ~1 second)
-    std::wstring cmd = L"\"" + ffmpeg + L"\" -y -i \"" + videoPath + L"\" -i \"" + audioPath + L"\" -c copy -movflags +faststart \"" + outputPath + L"\"";
-    
-    STARTUPINFOW si = { sizeof(si) };
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi = { 0 };
-    std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
-    cmdBuf.push_back(0);
-
-    BOOL ok = CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
-    if (ok) {
-        WaitForSingleObject(pi.hProcess, 60000);
+    auto runMergeCmd = [&](const std::wstring& cmd, DWORD waitMs) -> bool {
+        STARTUPINFOW si = { sizeof(si) };
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        si.wShowWindow = SW_HIDE;
+        PROCESS_INFORMATION pi = { 0 };
+        std::vector<wchar_t> cmdBuf(cmd.begin(), cmd.end());
+        cmdBuf.push_back(0);
+        if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+            return false;
+        }
+        WaitForSingleObject(pi.hProcess, waitMs);
+        DWORD exitCode = 1;
+        GetExitCodeProcess(pi.hProcess, &exitCode);
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
+        if (exitCode != 0) return false;
 
         HANDLE hFile = CreateFileW(outputPath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
         if (hFile != INVALID_HANDLE_VALUE) {
@@ -86,35 +87,23 @@ static bool MergeDashStreams(const std::wstring& videoPath, const std::wstring& 
                 return true;
             }
         }
-    }
+        return false;
+    };
 
-    // Strategy 2: In case audio stream is WebM/Opus and container is MP4, transcode audio to standard AAC
-    std::wstring cmd2 = L"\"" + ffmpeg + L"\" -y -i \"" + videoPath + L"\" -i \"" + audioPath + L"\" -c:v copy -c:a aac -b:a 192k -movflags +faststart \"" + outputPath + L"\"";
-    std::vector<wchar_t> cmdBuf2(cmd2.begin(), cmd2.end());
-    cmdBuf2.push_back(0);
-    ZeroMemory(&si, sizeof(si));
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    ZeroMemory(&pi, sizeof(pi));
+    // Strategy 1: Explicit video+audio stream mapping with fast copy (~1 second)
+    std::wstring cmd = L"\"" + ffmpeg + L"\" -y -i \"" + videoPath + L"\" -i \"" + audioPath + L"\" -map 0:v:0 -map 1:a:0 -c copy -movflags +faststart \"" + outputPath + L"\"";
+    if (runMergeCmd(cmd, 60000)) return true;
 
-    ok = CreateProcessW(NULL, cmdBuf2.data(), NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
-    if (ok) {
-        WaitForSingleObject(pi.hProcess, 120000);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+    // Strategy 2: Transcode audio (e.g. Opus/WebM -> AAC) while copying video
+    std::wstring cmd2 = L"\"" + ffmpeg + L"\" -y -i \"" + videoPath + L"\" -i \"" + audioPath + L"\" -map 0:v:0 -map 1:a:0 -c:v copy -c:a aac -b:a 192k -movflags +faststart \"" + outputPath + L"\"";
+    if (runMergeCmd(cmd2, 120000)) return true;
 
-        HANDLE hFile = CreateFileW(outputPath.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
-        if (hFile != INVALID_HANDLE_VALUE) {
-            LARGE_INTEGER sz;
-            GetFileSizeEx(hFile, &sz);
-            CloseHandle(hFile);
-            if (sz.QuadPart > 1024) {
-                DeleteFileW(videoPath.c_str());
-                DeleteFileW(audioPath.c_str());
-                return true;
-            }
-        }
+    // Strategy 3: Auto-map in case stream order differs
+    std::wstring cmd3 = L"\"" + ffmpeg + L"\" -y -i \"" + videoPath + L"\" -i \"" + audioPath + L"\" -c:v copy -c:a aac -b:a 192k -movflags +faststart \"" + outputPath + L"\"";
+    if (runMergeCmd(cmd3, 120000)) return true;
+
+    if (!allowVideoOnlyFallback) {
+        return false;
     }
 
     // Fallback: preserve video file so user doesn't lose the downloaded stream
@@ -335,10 +324,89 @@ static std::wstring StripKnownMediaExtension(std::wstring name) {
 static bool IsGenericMediaFilename(const std::wstring& name) {
     std::wstring lower = name;
     std::transform(lower.begin(), lower.end(), lower.begin(), ::towlower);
-    return lower.empty() || lower == L"watch" || lower == L"videoplayback" ||
-           lower == L"videoplayback.mp4" || lower == L"video.mp4" ||
+    return lower.empty() || lower == L"watch" || lower == L"watch.mp4" ||
+           lower == L"videoplayback" || lower == L"videoplayback.mp4" ||
+           lower == L"video" || lower == L"video.mp4" ||
+           lower == L"facebook" || lower == L"facebook.mp4" ||
+           lower == L"reels" || lower == L"reels.mp4" ||
+           lower == L"reel" || lower == L"reel.mp4" ||
            lower == L"audio" || lower == L"audio.mp3" || lower == L"audio.m4a" ||
            lower == L"download" || lower == L"download.bin";
+}
+
+static std::wstring WriteNetscapeCookiesTempFile(const std::wstring& cookieHeader, const std::wstring& targetUrl, int itemId) {
+    if (cookieHeader.empty() || targetUrl.empty()) return L"";
+
+    URL_COMPONENTS urlComp = { 0 };
+    urlComp.dwStructSize = sizeof(urlComp);
+    wchar_t hostBuf[512] = { 0 };
+    urlComp.lpszHostName = hostBuf;
+    urlComp.dwHostNameLength = 512;
+    if (!WinHttpCrackUrl(targetUrl.c_str(), (DWORD)targetUrl.length(), 0, &urlComp) || wcslen(hostBuf) == 0) {
+        return L"";
+    }
+
+    std::wstring host = hostBuf;
+    std::transform(host.begin(), host.end(), host.begin(), ::towlower);
+    std::wstring domain = host;
+    size_t dot1 = host.rfind(L'.');
+    if (dot1 != std::wstring::npos && dot1 > 0) {
+        size_t dot2 = host.rfind(L'.', dot1 - 1);
+        if (dot2 != std::wstring::npos) {
+            domain = host.substr(dot2); // e.g. ".facebook.com"
+        } else {
+            domain = L"." + host;
+        }
+    }
+
+    wchar_t tempDir[MAX_PATH] = { 0 };
+    if (GetTempPathW(MAX_PATH, tempDir) == 0) return L"";
+    wchar_t cookiePath[MAX_PATH] = { 0 };
+    swprintf_s(cookiePath, L"%stafim_ck_%d_%lu.txt", tempDir, itemId, GetTickCount());
+
+    auto wideToUtf8 = [](const std::wstring& w) -> std::string {
+        if (w.empty()) return "";
+        int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, NULL, 0, NULL, NULL);
+        if (len <= 0) return "";
+        std::string out(len, 0);
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, &out[0], len, NULL, NULL);
+        while (!out.empty() && out.back() == '\0') out.pop_back();
+        return out;
+    };
+
+    std::string domainUtf8 = wideToUtf8(domain);
+    std::string rawCookiesUtf8 = wideToUtf8(cookieHeader);
+    if (domainUtf8.empty() || rawCookiesUtf8.empty()) return L"";
+
+    std::string outText = "# Netscape HTTP Cookie File\n";
+    size_t pos = 0;
+    int count = 0;
+    while (pos < rawCookiesUtf8.length()) {
+        size_t semi = rawCookiesUtf8.find(';', pos);
+        std::string pair = (semi == std::string::npos) ? rawCookiesUtf8.substr(pos) : rawCookiesUtf8.substr(pos, semi - pos);
+        while (!pair.empty() && (pair.front() == ' ' || pair.front() == '\t')) pair.erase(0, 1);
+        while (!pair.empty() && (pair.back() == ' ' || pair.back() == '\t' || pair.back() == '\r' || pair.back() == '\n')) pair.pop_back();
+        size_t eq = pair.find('=');
+        if (eq != std::string::npos && eq > 0) {
+            std::string name = pair.substr(0, eq);
+            std::string val = pair.substr(eq + 1);
+            if (!name.empty() && name.find('\t') == std::string::npos && name.find('\n') == std::string::npos &&
+                val.find('\t') == std::string::npos && val.find('\n') == std::string::npos) {
+                outText += domainUtf8 + "\tTRUE\t/\tTRUE\t2147483647\t" + name + "\t" + val + "\n";
+                count++;
+            }
+        }
+        if (semi == std::string::npos) break;
+        pos = semi + 1;
+    }
+
+    if (count == 0) return L"";
+    HANDLE hFile = CreateFileW(cookiePath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hFile == INVALID_HANDLE_VALUE) return L"";
+    DWORD written = 0;
+    WriteFile(hFile, outText.data(), (DWORD)outText.size(), &written, NULL);
+    CloseHandle(hFile);
+    return cookiePath;
 }
 
 static std::wstring Utf8ToWideStr(const std::string& utf8) {
@@ -697,7 +765,7 @@ private:
                 }
             }
 
-            // Check Google Drive virus warning in HTML
+            // Check Google Drive virus warning in HTML or reject error HTML/JSON payloads on direct media
             wchar_t ctHeader[256] = { 0 };
             DWORD ctSize = sizeof(ctHeader);
             if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX, ctHeader, &ctSize, WINHTTP_NO_HEADER_INDEX)) {
@@ -732,6 +800,15 @@ private:
                         WinHttpCloseHandle(hConnect);
                         continue;
                     }
+                } else if (!IsGoogleDriveUrl(fetchUrl) &&
+                           (ct.find(L"text/html") != std::wstring::npos || ct.find(L"application/json") != std::wstring::npos)) {
+                    WinHttpCloseHandle(hRequest);
+                    WinHttpCloseHandle(hConnect);
+                    WinHttpCloseHandle(hSession);
+                    if (connIndex < (int)m_item->connections.size()) {
+                        m_item->connections[connIndex].status = L"Invalid media response";
+                    }
+                    return false;
                 }
             }
 
@@ -982,19 +1059,24 @@ private:
             return;
         }
 
-        if (!vSuccess) {
-            DeleteFileW(videoTemp.c_str());
-            DeleteFileW(audioTemp.c_str());
-            if (!m_item->referer.empty() && IsFallbackExtractablePageUrl(m_item->referer)) {
+        bool hasFallbackPage = (!m_item->referer.empty() && IsFallbackExtractablePageUrl(m_item->referer));
+        if (!vSuccess || !aSuccess || !FileExistsAndNonEmpty(audioTemp)) {
+            if (hasFallbackPage) {
+                DeleteFileW(videoTemp.c_str());
+                DeleteFileW(audioTemp.c_str());
                 m_item->isDash = false;
                 m_item->audioUrl.clear();
                 RunYtDlpDownload(m_item->referer);
                 return;
             }
-            m_item->status = DownloadStatus::Error;
-            if (m_callback) m_callback->OnFinished(m_item->id, false, L"Failed to download video stream");
-            m_isRunning = false;
-            return;
+            if (!vSuccess) {
+                DeleteFileW(videoTemp.c_str());
+                DeleteFileW(audioTemp.c_str());
+                m_item->status = DownloadStatus::Error;
+                if (m_callback) m_callback->OnFinished(m_item->id, false, L"Failed to download video stream");
+                m_isRunning = false;
+                return;
+            }
         }
 
         // Muxing Phase (DASH audio + video merge)
@@ -1006,10 +1088,27 @@ private:
             m_callback->OnStatusChange(m_item->id, DownloadStatus::Downloading);
         }
 
-        bool mergeOk = MergeDashStreams(videoTemp, audioTemp, fullFilePath);
+        bool mergeOk = MergeDashStreams(videoTemp, audioTemp, fullFilePath, !hasFallbackPage);
+        if (!mergeOk && hasFallbackPage) {
+            m_item->isMerging = false;
+            DeleteFileW(videoTemp.c_str());
+            DeleteFileW(audioTemp.c_str());
+            m_item->isDash = false;
+            m_item->audioUrl.clear();
+            RunYtDlpDownload(m_item->referer);
+            return;
+        }
 
         m_item->isMerging = false;
         if (mergeOk) {
+            uint64_t mergedSz = 0;
+            if (FileExistsAndNonEmpty(fullFilePath, &mergedSz)) {
+                m_item->totalBytes = mergedSz;
+                m_item->downloadedBytes = mergedSz;
+                m_item->audioTotalBytes = 0;
+                m_item->audioDownloadedBytes = 0;
+                m_item->isDash = false;
+            }
             m_item->status = DownloadStatus::Complete;
             m_item->connections[0].status = L"Complete";
             m_item->connections[1].status = L"Complete";
@@ -1370,6 +1469,14 @@ private:
             extraHdrs += L" --referer \"https://www.youtube.com/\"";
         }
 
+        std::wstring cookieTempFile;
+        if (!IsYouTubeWatchUrl(videoUrl) && !m_item->cookies.empty()) {
+            cookieTempFile = WriteNetscapeCookiesTempFile(m_item->cookies, videoUrl, m_item->id);
+            if (!cookieTempFile.empty()) {
+                extraHdrs += L" --cookies \"" + cookieTempFile + L"\"";
+            }
+        }
+
         std::wstring ffmpeg = LocateFfmpeg();
         std::wstring ffmpegDir;
         if (ffmpeg.find(L'\\') != std::wstring::npos) {
@@ -1401,18 +1508,19 @@ private:
         } else {
             std::wstring fmtFilter;
             if (m_item->qualityHeight > 0) {
-                fmtFilter = L"bestvideo[height<=" + std::to_wstring(m_item->qualityHeight) + L"][ext=mp4]+bestaudio[ext=m4a]/bestvideo[height<=" + std::to_wstring(m_item->qualityHeight) + L"]+bestaudio/best[height<=" + std::to_wstring(m_item->qualityHeight) + L"]/best";
+                fmtFilter = L"bv*[height<=" + std::to_wstring(m_item->qualityHeight) + L"]+ba/b[height<=" + std::to_wstring(m_item->qualityHeight) + L"]/bv*+ba/b";
             } else {
-                fmtFilter = L"bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best";
+                fmtFilter = L"bv*+ba/b";
             }
             cmd = toolPrefix + L" --newline --no-colors --windows-filenames --no-playlist" + ffmpegArg +
-                L" -f \"" + fmtFilter + L"\" --merge-output-format mp4" + extraHdrs + L" -o \"" +
+                L" -f \"" + fmtFilter + L"\" -S \"res,vcodec:h264,acodec:m4a\" --merge-output-format mp4" + extraHdrs + L" -o \"" +
                 outTemplate + L"\" \"" + videoUrl + L"\"";
         }
 
         SECURITY_ATTRIBUTES sa = { sizeof(sa), NULL, TRUE };
         HANDLE hReadPipe, hWritePipe;
         if (!CreatePipe(&hReadPipe, &hWritePipe, &sa, 0)) {
+            if (!cookieTempFile.empty()) DeleteFileW(cookieTempFile.c_str());
             m_item->status = DownloadStatus::Error;
             if (m_callback) m_callback->OnFinished(m_item->id, false, L"Failed to create execution pipe");
             m_isRunning = false;
@@ -1433,6 +1541,7 @@ private:
         if (!CreateProcessW(NULL, cmdBuf.data(), NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
             CloseHandle(hWritePipe);
             CloseHandle(hReadPipe);
+            if (!cookieTempFile.empty()) DeleteFileW(cookieTempFile.c_str());
             m_item->status = DownloadStatus::Error;
             if (m_callback) m_callback->OnFinished(m_item->id, false, L"Failed to launch yt-dlp downloader");
             m_isRunning = false;
@@ -1572,6 +1681,9 @@ private:
             CloseHandle(pi.hThread);
         }
         m_hChildProcess = NULL;
+        if (!cookieTempFile.empty()) {
+            DeleteFileW(cookieTempFile.c_str());
+        }
 
         if (m_isPaused) {
             m_item->isMerging = false;

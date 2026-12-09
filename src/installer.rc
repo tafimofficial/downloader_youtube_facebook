@@ -12,6 +12,7 @@
 #define IDR_EXT_ICON48       211
 #define IDR_EXT_ICON128      212
 #define IDR_EXT_YT_BRIDGE    213
+#define IDR_EXT_FB_BRIDGE    214
 
 IDI_APP_ICON ICON "res\\app.ico"
 
@@ -28,5 +29,6 @@ IDI_APP_ICON ICON "res\\app.ico"
 211 RCDATA "extension\\icons\\icon48.png"
 212 RCDATA "extension\\icons\\icon128.png"
 213 RCDATA "extension\\yt_bridge.js"
+214 RCDATA "extension\\fb_bridge.js"
 
 1 24 "src\\manifest.xml"

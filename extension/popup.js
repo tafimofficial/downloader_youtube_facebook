@@ -204,12 +204,29 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   });
 
+  function isDirectSocialVideoUrl(url) {
+    if (!url) return false;
+    const u = url.toLowerCase();
+    if (u.includes('youtube.com/watch') || u.includes('youtu.be/') || u.includes('youtube.com/shorts') || u.includes('music.youtube.com/')) {
+      return true;
+    }
+    if ((u.includes('facebook.com/') || u.includes('fb.com/')) &&
+        (u.includes('/watch') || u.includes('/reel/') || u.includes('/videos/') || u.includes('/share/') || u.includes('story.php') || u.includes('permalink.php'))) {
+      return true;
+    }
+    if (u.includes('fb.watch/') || u.includes('instagram.com/reel') || u.includes('instagram.com/p/') ||
+        u.includes('tiktok.com/@') || u.includes('x.com/') && u.includes('/status/') ||
+        u.includes('twitter.com/') && u.includes('/status/') ||
+        u.includes('vimeo.com/') || u.includes('soundcloud.com/')) {
+      return true;
+    }
+    return false;
+  }
+
   btnDownloadPageVideo.addEventListener('click', () => {
     if (!activeTab) return;
     const base = cleanTitle(activeTab.title, 'video');
-    const tabUrlLower = (activeTab.url || '').toLowerCase();
-    const isYtTab = tabUrlLower.includes('youtube.com') || tabUrlLower.includes('youtu.be');
-    if (isYtTab) {
+    if (isDirectSocialVideoUrl(activeTab.url)) {
       dispatchDownload({
         url: activeTab.url,
         filename: `${base}.mp4`,

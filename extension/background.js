@@ -334,6 +334,7 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
   let bytes = 0;
   let itag = null;
   let height = 0;
+  let fbAssetId = '';
 
   // 1. YouTube googlevideo.com
   if (url.includes('googlevideo.com/videoplayback')) {
@@ -390,24 +391,36 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
       uLower.includes('.webp') || uLower.includes('.gif') || uLower.includes('.css') || uLower.includes('.js');
 
     if (!isNonMedia) {
-      let efgTag = '';
+      let efgDecoded = '';
+      let efgObj = null;
       try {
         const u = new URL(url);
         const efg = u.searchParams.get('efg');
         if (efg) {
-          efgTag = atob(efg.replace(/-/g, '+').replace(/_/g, '/')).toLowerCase();
+          efgDecoded = atob(efg.replace(/-/g, '+').replace(/_/g, '/'));
+          try { efgObj = JSON.parse(efgDecoded); } catch (_) {}
         }
       } catch (_) {}
 
-      const efgIsAudio = efgTag.includes('audio') && !efgTag.includes('video');
+      const efgTag = String(
+        (efgObj && (efgObj.vencode_tag || efgObj.encode_tag)) || efgDecoded || ''
+      ).toLowerCase();
+      if (efgObj) {
+        fbAssetId = String(efgObj.xpv_asset_id || efgObj.asset_id || efgObj.video_id || '');
+      }
+
+      const efgMime = String((efgObj && efgObj.mime_type) || '').toLowerCase();
+      const efgIsAudio = (efgTag.includes('audio') && !efgTag.includes('h264') && !efgTag.includes('avc') &&
+        !efgTag.includes('vp9') && !efgTag.includes('av1') && !efgTag.includes('hevc')) ||
+        efgMime.startsWith('audio/');
       const resMatch = efgTag.match(/(\d{3,4})\s*p/);
       if (resMatch) {
         height = parseInt(resMatch[1], 10);
       }
 
-      if (ct.startsWith('audio/') || url.includes('&mime=audio') || url.includes('/audio/') || efgIsAudio) {
+      if (ct.startsWith('audio/') || uLower.includes('mime=audio') || uLower.includes('/audio/') || efgIsAudio) {
         isAudio = true;
-        mime = ct.startsWith('audio/') ? ct : 'audio/mp4';
+        mime = ct.startsWith('audio/') ? ct : (efgMime || 'audio/mp4');
       } else if (ct.startsWith('video/') || uLower.includes('.mp4') || uLower.includes('bytestart=')) {
         isVideo = true;
         isDash = !efgTag.includes('progressive');
@@ -446,7 +459,8 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
 
   // Handle Audio Stream discovery
   if (isAudio) {
-    if (bytes > 0 && bytes < 12 * 1024) {
+    const minAudioBytes = url.includes('fbcdn.net') ? 4 * 1024 : 12 * 1024;
+    if (bytes > 0 && bytes < minAudioBytes) {
       return;
     }
 
@@ -497,6 +511,7 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
       url: streamUrl,
       itag: itag,
       mime: mime,
+      assetId: fbAssetId,
       sizeStr: sizeStr,
       bytes: bytes,
       container: audioContainer,
@@ -514,6 +529,7 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
       url: streamUrl,
       isAudio: true,
       itag: itag,
+      assetId: fbAssetId,
       type: mime,
       container: audioContainer,
       quality: audioQuality,
@@ -527,11 +543,16 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
       tabAudios.set(audioKey, audioItem);
     }
 
-    // Retroactively update any videos on this tab with the newly discovered audio stream!
+    // Retroactively update matching DASH videos on this tab with the newly discovered audio stream
     if (capturedMediaByTab.has(details.tabId)) {
       const tabMedia = capturedMediaByTab.get(details.tabId);
       for (const mediaItem of tabMedia.values()) {
-        if (mediaItem.isDash && !mediaItem.audioUrl) {
+        if (!mediaItem.isDash) continue;
+        if (fbAssetId && mediaItem.assetId) {
+          if (fbAssetId === mediaItem.assetId) {
+            mediaItem.audioUrl = streamUrl;
+          }
+        } else if (!mediaItem.audioUrl) {
           mediaItem.audioUrl = streamUrl;
         }
       }
@@ -562,16 +583,29 @@ chrome.webRequest.onResponseStarted.addListener((details) => {
     const tabMedia = capturedMediaByTab.get(details.tabId);
 
     let audioUrl = '';
-    if (isDash && capturedAudioByTab.has(details.tabId)) {
-      audioUrl = capturedAudioByTab.get(details.tabId).url;
+    if (isDash) {
+      if (fbAssetId && capturedAudioListByTab.has(details.tabId)) {
+        for (const a of capturedAudioListByTab.get(details.tabId).values()) {
+          if (a.assetId && a.assetId === fbAssetId) {
+            audioUrl = a.url;
+            break;
+          }
+        }
+      }
+      if (!audioUrl && !fbAssetId && capturedAudioByTab.has(details.tabId)) {
+        audioUrl = capturedAudioByTab.get(details.tabId).url;
+      }
     }
 
-    const mediaKey = (height > 0) ? ('h:' + height) : (itag ? ('itag:' + itag) : ('url:' + streamUrl.split('?')[0]));
+    const mediaKey = fbAssetId
+      ? ('fb:' + fbAssetId + ':' + (height > 0 ? height : streamUrl.split('?')[0]))
+      : ((height > 0) ? ('h:' + height) : (itag ? ('itag:' + itag) : ('url:' + streamUrl.split('?')[0])));
     if (!tabMedia.has(mediaKey)) {
       const mediaItem = {
         url: streamUrl,
         audioUrl: audioUrl,
         isDash: isDash,
+        assetId: fbAssetId,
         type: mime,
         container: container,
         quality: quality,
@@ -604,6 +638,18 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   capturedMediaByTab.delete(tabId);
   capturedAudioByTab.delete(tabId);
   capturedAudioListByTab.delete(tabId);
+});
+
+chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.url) {
+    capturedMediaByTab.delete(tabId);
+    capturedAudioByTab.delete(tabId);
+    capturedAudioListByTab.delete(tabId);
+    chrome.tabs.sendMessage(tabId, {
+      action: 'tafimTabNavigated',
+      url: changeInfo.url
+    }).catch(() => {});
+  }
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {

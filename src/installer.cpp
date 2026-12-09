@@ -78,6 +78,7 @@ static void CopyDirectoryRecursive(const std::wstring& src, const std::wstring& 
 #define IDR_EXT_ICON48       211
 #define IDR_EXT_ICON128      212
 #define IDR_EXT_YT_BRIDGE    213
+#define IDR_EXT_FB_BRIDGE    214
 
 static bool ExtractResourceToFile(int resId, LPCWSTR resType, const std::wstring& outputPath) {
     HRSRC hRes = FindResourceW(NULL, MAKEINTRESOURCEW(resId), resType);
@@ -178,7 +179,7 @@ static void PerformInstallation(HWND hWnd) {
     CreateDirectoryW(dstIcons, NULL);
 
     wchar_t fManifest[MAX_PATH], fBg[MAX_PATH], fContent[MAX_PATH], fCss[MAX_PATH], fPopHtml[MAX_PATH], fPopJs[MAX_PATH];
-    wchar_t fI16[MAX_PATH], fI48[MAX_PATH], fI128[MAX_PATH], fYtBridge[MAX_PATH];
+    wchar_t fI16[MAX_PATH], fI48[MAX_PATH], fI128[MAX_PATH], fYtBridge[MAX_PATH], fFbBridge[MAX_PATH];
     PathCombineW(fManifest, dstExt, L"manifest.json");
     PathCombineW(fBg, dstExt, L"background.js");
     PathCombineW(fContent, dstExt, L"content.js");
@@ -186,6 +187,7 @@ static void PerformInstallation(HWND hWnd) {
     PathCombineW(fPopHtml, dstExt, L"popup.html");
     PathCombineW(fPopJs, dstExt, L"popup.js");
     PathCombineW(fYtBridge, dstExt, L"yt_bridge.js");
+    PathCombineW(fFbBridge, dstExt, L"fb_bridge.js");
     PathCombineW(fI16, dstIcons, L"icon16.png");
     PathCombineW(fI48, dstIcons, L"icon48.png");
     PathCombineW(fI128, dstIcons, L"icon128.png");
@@ -198,6 +200,7 @@ static void PerformInstallation(HWND hWnd) {
         ExtractResourceToFile(IDR_EXT_POPUP_HTML, RT_RCDATA, fPopHtml);
         ExtractResourceToFile(IDR_EXT_POPUP_JS, RT_RCDATA, fPopJs);
         ExtractResourceToFile(IDR_EXT_YT_BRIDGE, RT_RCDATA, fYtBridge);
+        ExtractResourceToFile(IDR_EXT_FB_BRIDGE, RT_RCDATA, fFbBridge);
         ExtractResourceToFile(IDR_EXT_ICON16, RT_RCDATA, fI16);
         ExtractResourceToFile(IDR_EXT_ICON48, RT_RCDATA, fI48);
         ExtractResourceToFile(IDR_EXT_ICON128, RT_RCDATA, fI128);

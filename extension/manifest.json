@@ -29,6 +29,13 @@
       "world": "MAIN"
     },
     {
+      "matches": ["*://*.facebook.com/*", "*://*.fb.watch/*", "*://*.fb.com/*"],
+      "js": ["fb_bridge.js"],
+      "run_at": "document_start",
+      "world": "MAIN",
+      "all_frames": true
+    },
+    {
       "matches": ["<all_urls>"],
       "js": ["content.js"],
       "css": ["content.css"],
