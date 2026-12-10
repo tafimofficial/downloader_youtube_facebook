@@ -46,14 +46,102 @@ const CATCH_MIMES = [
 ];
 
 let captureDownloadsEnabled = true;
-chrome.storage.local.get({ captureDownloads: true }, (res) => {
-  if (res) captureDownloadsEnabled = res.captureDownloads !== false;
+let handledBrowserDownloads = new Set();
+const inFlightDownloadKeys = new Set();
+
+function storageGet(keys) {
+  return new Promise((resolve) => {
+    try {
+      chrome.storage.local.get(keys, (res) => {
+        void chrome.runtime.lastError;
+        resolve(res || {});
+      });
+    } catch (_) {
+      resolve({});
+    }
+  });
+}
+
+function getDownloadUniqueKey(item) {
+  return `${item.id}|${item.startTime || ''}`;
+}
+
+function markDownloadHandled(item) {
+  try {
+    const key = getDownloadUniqueKey(item);
+    handledBrowserDownloads.add(key);
+    const arr = Array.from(handledBrowserDownloads).slice(-100);
+    handledBrowserDownloads = new Set(arr);
+    chrome.storage.local.set({ handledBrowserDownloads: arr }, () => { void chrome.runtime.lastError; });
+  } catch (_) {}
+}
+
+function seedExistingBrowserDownloads() {
+  if (!chrome.downloads || !chrome.downloads.search) return;
+  try {
+    chrome.downloads.search({}, async (items) => {
+      void chrome.runtime.lastError;
+      if (!Array.isArray(items) || items.length === 0) return;
+      const stored = await storageGet({ handledBrowserDownloads: [] });
+      if (Array.isArray(stored.handledBrowserDownloads)) {
+        stored.handledBrowserDownloads.forEach(k => handledBrowserDownloads.add(k));
+      }
+      for (const it of items) {
+        handledBrowserDownloads.add(getDownloadUniqueKey(it));
+      }
+      const trimmed = Array.from(handledBrowserDownloads).slice(-100);
+      handledBrowserDownloads = new Set(trimmed);
+      chrome.storage.local.set({ handledBrowserDownloads: trimmed }, () => { void chrome.runtime.lastError; });
+    });
+  } catch (_) {}
+}
+
+chrome.storage.local.get({ captureDownloads: true, handledBrowserDownloads: [] }, (res) => {
+  if (res) {
+    captureDownloadsEnabled = res.captureDownloads !== false;
+    if (Array.isArray(res.handledBrowserDownloads)) {
+      handledBrowserDownloads = new Set(res.handledBrowserDownloads);
+    }
+  }
 });
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area === 'local' && changes.captureDownloads) {
     captureDownloadsEnabled = changes.captureDownloads.newValue !== false;
   }
 });
+
+function isLiveNewBrowserDownload(item) {
+  if (!item || !captureDownloadsEnabled) return false;
+  if (item.byExtensionId && item.byExtensionId === chrome.runtime.id) return false;
+  if (item.state && item.state !== 'in_progress') return false;
+  if (item.paused) return false;
+  if (item.startTime) {
+    const startedAt = Date.parse(item.startTime);
+    if (!isNaN(startedAt) && (Date.now() - startedAt) > 15000) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function isCaptureAndUnhandled(item) {
+  if (!isLiveNewBrowserDownload(item)) return false;
+  const key = getDownloadUniqueKey(item);
+  if (inFlightDownloadKeys.has(key) || handledBrowserDownloads.has(key)) return false;
+  inFlightDownloadKeys.add(key);
+
+  const res = await storageGet({ captureDownloads: true, handledBrowserDownloads: [] });
+  captureDownloadsEnabled = res.captureDownloads !== false;
+  if (!captureDownloadsEnabled) {
+    inFlightDownloadKeys.delete(key);
+    return false;
+  }
+  if (Array.isArray(res.handledBrowserDownloads)) {
+    res.handledBrowserDownloads.forEach(k => handledBrowserDownloads.add(k));
+  }
+  if (handledBrowserDownloads.has(key)) return false;
+  return true;
+}
 
 function sendTabMessageSafe(tabId, msg) {
   if (typeof tabId !== 'number' || tabId < 0) return;
@@ -139,11 +227,18 @@ function ensureContextMenu() {
   } catch (_) {}
 }
 
-chrome.runtime.onInstalled.addListener(ensureContextMenu);
+chrome.runtime.onInstalled.addListener(() => {
+  ensureContextMenu();
+  seedExistingBrowserDownloads();
+});
 if (chrome.runtime.onStartup) {
-  chrome.runtime.onStartup.addListener(ensureContextMenu);
+  chrome.runtime.onStartup.addListener(() => {
+    ensureContextMenu();
+    seedExistingBrowserDownloads();
+  });
 }
 ensureContextMenu();
+seedExistingBrowserDownloads();
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const url = info.linkUrl || info.srcUrl;
@@ -197,7 +292,7 @@ function cancelAndEraseDownload(id) {
 // Guarded Chromium-only API (not present in Firefox)
 if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
   chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
-    if (!captureDownloadsEnabled || item.byExtensionId === chrome.runtime.id) {
+    if (!isLiveNewBrowserDownload(item)) {
       suggest();
       return;
     }
@@ -209,9 +304,14 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
     }
 
     if (shouldInterceptDownload(rawUrl, item.filename, item.mime)) {
-      console.log('[Tafim] Intercepting download:', item.filename, rawUrl);
-
       (async () => {
+        if (!(await isCaptureAndUnhandled(item))) {
+          suggest();
+          return;
+        }
+        markDownloadHandled(item);
+        console.log('[Tafim] Intercepting download:', item.filename, rawUrl);
+
         let cookies = '';
         try {
           cookies = await getCookiesForUrl(rawUrl);
@@ -234,13 +334,14 @@ if (chrome.downloads && chrome.downloads.onDeterminingFilename) {
 // Primary Download Sniffer in Firefox: onCreated (handles extension, MIME, filename, and cloud downloads)
 if (chrome.downloads && chrome.downloads.onCreated) {
   chrome.downloads.onCreated.addListener(async (item) => {
-    if (!captureDownloadsEnabled) return;
-    if (item.byExtensionId && item.byExtensionId === chrome.runtime.id) return;
+    if (!isLiveNewBrowserDownload(item)) return;
 
     const rawUrl = item.finalUrl || item.url || '';
     if (!rawUrl || rawUrl.startsWith('blob:') || rawUrl.startsWith('data:') || rawUrl.startsWith('filesystem:')) return;
 
     if (shouldInterceptDownload(rawUrl, item.filename, item.mime)) {
+      if (!(await isCaptureAndUnhandled(item))) return;
+      markDownloadHandled(item);
       console.log('[Tafim] Intercepting Firefox download:', item.filename, rawUrl);
       let cookies = '';
       try {
