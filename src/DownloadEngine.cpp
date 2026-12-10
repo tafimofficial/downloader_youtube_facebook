@@ -399,39 +399,354 @@ static bool IsFallbackExtractablePageUrl(const std::wstring& url) {
     return IsWebVideoPageUrl(url);
 }
 
+static std::wstring ToLowerAsciiW(std::wstring s) {
+    for (wchar_t& ch : s) {
+        if (ch >= L'A' && ch <= L'Z') ch = (wchar_t)(ch - L'A' + L'a');
+    }
+    return s;
+}
+
+static std::string ToLowerAsciiA(std::string s) {
+    for (char& ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
+    }
+    return s;
+}
+
+static std::wstring ExtractUrlHostLower(const std::wstring& url) {
+    size_t schemeEnd = url.find(L"://");
+    size_t hostStart = (schemeEnd != std::wstring::npos) ? (schemeEnd + 3) : 0;
+    size_t authAt = url.find(L'@', hostStart);
+    size_t slashPos = url.find_first_of(L"/?#", hostStart);
+    if (authAt != std::wstring::npos && (slashPos == std::wstring::npos || authAt < slashPos)) {
+        hostStart = authAt + 1;
+    }
+    size_t hostEnd = url.find_first_of(L":/?#", hostStart);
+    std::wstring host = (hostEnd == std::wstring::npos) ? url.substr(hostStart) : url.substr(hostStart, hostEnd - hostStart);
+    return ToLowerAsciiW(host);
+}
+
+static bool HostMatchesDomain(const std::wstring& host, const std::wstring& domain) {
+    if (host == domain) return true;
+    if (host.length() > domain.length() + 1) {
+        size_t pos = host.length() - domain.length();
+        if (host[pos - 1] == L'.' && host.compare(pos, domain.length(), domain) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool IsGoogleVideoUrl(const std::wstring& url) {
-    return url.find(L"googlevideo.com") != std::wstring::npos;
+    return HostMatchesDomain(ExtractUrlHostLower(url), L"googlevideo.com");
 }
 
 static bool IsGoogleDriveUrl(const std::wstring& url) {
-    std::wstring u = url;
-    std::transform(u.begin(), u.end(), u.begin(), ::towlower);
-    return u.find(L"drive.google.com") != std::wstring::npos ||
-           u.find(L"drive.usercontent.google.com") != std::wstring::npos ||
-           u.find(L"docs.google.com") != std::wstring::npos;
+    std::wstring host = ExtractUrlHostLower(url);
+    return HostMatchesDomain(host, L"drive.google.com") ||
+           HostMatchesDomain(host, L"drive.usercontent.google.com") ||
+           HostMatchesDomain(host, L"docs.google.com");
+}
+
+static bool IsGoogleDomainUrl(const std::wstring& url) {
+    std::wstring host = ExtractUrlHostLower(url);
+    return HostMatchesDomain(host, L"google.com") ||
+           HostMatchesDomain(host, L"googleapis.com") ||
+           HostMatchesDomain(host, L"googleusercontent.com") ||
+           HostMatchesDomain(host, L"googlevideo.com") ||
+           HostMatchesDomain(host, L"gvt1.com") ||
+           HostMatchesDomain(host, L"gvt2.com") ||
+           HostMatchesDomain(host, L"ggpht.com") ||
+           HostMatchesDomain(host, L"gstatic.com");
+}
+
+static bool ShouldUseCurlFallback(const std::wstring& url) {
+    if (IsGoogleDomainUrl(url)) return false;
+    std::wstring urlLow = ToLowerAsciiW(url);
+    if (urlLow.find(L"x-goog-signature=") != std::wstring::npos ||
+        urlLow.find(L"x-goog-algorithm=") != std::wstring::npos ||
+        urlLow.find(L"goog-credential=") != std::wstring::npos) {
+        return false;
+    }
+    return true;
+}
+
+static bool ShouldSendCookiesToUrl(const std::wstring& reqUrl, const std::wstring& origUrl) {
+    std::wstring urlLow = ToLowerAsciiW(reqUrl);
+    // Signed CDN URLs embed authentication in query params; foreign cookies trigger 400/403 on GCS/GFE/S3.
+    if (urlLow.find(L"x-goog-signature=") != std::wstring::npos ||
+        urlLow.find(L"x-amz-signature=") != std::wstring::npos ||
+        urlLow.find(L"goog-credential=") != std::wstring::npos) {
+        return false;
+    }
+
+    std::wstring reqHost = ExtractUrlHostLower(reqUrl);
+    std::wstring origHost = ExtractUrlHostLower(origUrl);
+    if (reqHost.empty() || origHost.empty()) return true;
+    if (reqHost == origHost) return true;
+
+    // Public/binary Google CDN endpoints reject unrelated portal cookies after redirects.
+    if (HostMatchesDomain(reqHost, L"storage.googleapis.com") ||
+        HostMatchesDomain(reqHost, L"storage.cloud.google.com") ||
+        HostMatchesDomain(reqHost, L"firebasestorage.googleapis.com") ||
+        HostMatchesDomain(reqHost, L"dl.google.com") ||
+        HostMatchesDomain(reqHost, L"gvt1.com") ||
+        HostMatchesDomain(reqHost, L"gvt2.com") ||
+        HostMatchesDomain(reqHost, L"googlevideo.com")) {
+        return false;
+    }
+
+    // Preserve Google session cookies across Drive / Takeout / usercontent hops.
+    bool reqGoogleAuth = HostMatchesDomain(reqHost, L"google.com") || HostMatchesDomain(reqHost, L"googleusercontent.com");
+    bool origGoogleAuth = HostMatchesDomain(origHost, L"google.com") || HostMatchesDomain(origHost, L"googleusercontent.com");
+    if (reqGoogleAuth && origGoogleAuth) {
+        return true;
+    }
+
+    return false;
 }
 
 static bool IsStrictlyRateLimitedCloudUrl(const std::wstring& url) {
-    std::wstring u = url;
-    std::transform(u.begin(), u.end(), u.begin(), ::towlower);
+    std::wstring host = ExtractUrlHostLower(url);
     return IsGoogleDriveUrl(url) ||
-           u.find(L"takeout.google.com") != std::wstring::npos ||
-           u.find(L"takeout-download.usercontent.google.com") != std::wstring::npos ||
-           u.find(L"oaiusercontent.com") != std::wstring::npos ||
-           u.find(L"chatgpt.com") != std::wstring::npos;
+           HostMatchesDomain(host, L"takeout.google.com") ||
+           HostMatchesDomain(host, L"takeout-download.usercontent.google.com") ||
+           HostMatchesDomain(host, L"googleusercontent.com") ||
+           HostMatchesDomain(host, L"storage.googleapis.com") ||
+           HostMatchesDomain(host, L"storage.cloud.google.com") ||
+           HostMatchesDomain(host, L"firebasestorage.googleapis.com") ||
+           HostMatchesDomain(host, L"dl.google.com") ||
+           HostMatchesDomain(host, L"gvt1.com") ||
+           HostMatchesDomain(host, L"gvt2.com") ||
+           HostMatchesDomain(host, L"oaiusercontent.com") ||
+           HostMatchesDomain(host, L"chatgpt.com");
 }
 
 static bool IsCloudOrProtectedUrl(const std::wstring& url) {
-    std::wstring u = url;
-    std::transform(u.begin(), u.end(), u.begin(), ::towlower);
+    std::wstring host = ExtractUrlHostLower(url);
     return IsStrictlyRateLimitedCloudUrl(url) ||
-           u.find(L"video-downloads.googleusercontent.com") != std::wstring::npos ||
-           u.find(L"googleusercontent.com") != std::wstring::npos ||
-           u.find(L"storage.googleapis.com") != std::wstring::npos ||
-           u.find(L"dropbox.com") != std::wstring::npos ||
-           u.find(L"mediafire.com") != std::wstring::npos ||
-           u.find(L"1drv.ms") != std::wstring::npos ||
-           u.find(L"onedrive.live.com") != std::wstring::npos;
+           IsGoogleDomainUrl(url) ||
+           HostMatchesDomain(host, L"dropbox.com") ||
+           HostMatchesDomain(host, L"mediafire.com") ||
+           HostMatchesDomain(host, L"1drv.ms") ||
+           HostMatchesDomain(host, L"onedrive.live.com");
+}
+
+static int GetRecommendedMaxConnections(const std::wstring& url, int userConns) {
+    std::wstring host = ExtractUrlHostLower(url);
+    if (IsGoogleDriveUrl(url) ||
+        HostMatchesDomain(host, L"takeout.google.com") ||
+        HostMatchesDomain(host, L"takeout-download.usercontent.google.com") ||
+        HostMatchesDomain(host, L"googleusercontent.com") ||
+        HostMatchesDomain(host, L"oaiusercontent.com") ||
+        HostMatchesDomain(host, L"chatgpt.com")) {
+        return (std::min)(userConns, 4);
+    }
+    if (HostMatchesDomain(host, L"storage.googleapis.com") ||
+        HostMatchesDomain(host, L"storage.cloud.google.com") ||
+        HostMatchesDomain(host, L"firebasestorage.googleapis.com") ||
+        HostMatchesDomain(host, L"dl.google.com") ||
+        HostMatchesDomain(host, L"gvt1.com") ||
+        HostMatchesDomain(host, L"gvt2.com") ||
+        HostMatchesDomain(host, L"dropbox.com") ||
+        HostMatchesDomain(host, L"mediafire.com") ||
+        HostMatchesDomain(host, L"1drv.ms") ||
+        HostMatchesDomain(host, L"onedrive.live.com")) {
+        return (std::min)(userConns, 8);
+    }
+    return userConns;
+}
+
+static std::string DecodeMinimalHtmlEntitiesA(std::string s) {
+    size_t p = 0;
+    while ((p = s.find("&amp;", p)) != std::string::npos) {
+        s.replace(p, 5, "&");
+        p += 1;
+    }
+    return s;
+}
+
+static std::string UrlEncodeQueryComponentA(const std::string& s) {
+    std::string out;
+    out.reserve(s.size() + 16);
+    static const char hex[] = "0123456789ABCDEF";
+    for (unsigned char c : s) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') {
+            out.push_back((char)c);
+        } else {
+            out.push_back('%');
+            out.push_back(hex[(c >> 4) & 0xF]);
+            out.push_back(hex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
+static std::string ExtractHtmlAttrA(const std::string& tagOrig, const std::string& tagLower, const std::string& attrName) {
+    std::string pattern = attrName + "=";
+    size_t pos = 0;
+    while ((pos = tagLower.find(pattern, pos)) != std::string::npos) {
+        if (pos > 0) {
+            char prev = tagLower[pos - 1];
+            if (prev != ' ' && prev != '\t' && prev != '\r' && prev != '\n') {
+                pos += pattern.size();
+                continue;
+            }
+        }
+        size_t valStart = pos + pattern.size();
+        while (valStart < tagOrig.size() && (tagOrig[valStart] == ' ' || tagOrig[valStart] == '\t')) valStart++;
+        if (valStart >= tagOrig.size()) return "";
+        char quote = tagOrig[valStart];
+        if (quote == '"' || quote == '\'') {
+            valStart++;
+            size_t valEnd = tagOrig.find(quote, valStart);
+            if (valEnd == std::string::npos) return "";
+            return DecodeMinimalHtmlEntitiesA(tagOrig.substr(valStart, valEnd - valStart));
+        }
+        size_t valEnd = tagOrig.find_first_of(" \t\r\n>", valStart);
+        return DecodeMinimalHtmlEntitiesA((valEnd == std::string::npos) ? tagOrig.substr(valStart) : tagOrig.substr(valStart, valEnd - valStart));
+    }
+    return "";
+}
+
+static bool TryResolveGoogleDriveConfirmUrl(HINTERNET hRequest, const std::wstring& currentUrl, std::wstring& outNextUrl) {
+    outNextUrl.clear();
+    std::string htmlStr;
+    htmlStr.reserve(32768);
+    char chunk[16384];
+    DWORD bytesRead = 0;
+    while (htmlStr.size() < 262144 && WinHttpReadData(hRequest, chunk, sizeof(chunk), &bytesRead) && bytesRead > 0) {
+        htmlStr.append(chunk, bytesRead);
+    }
+    if (htmlStr.empty()) return false;
+
+    std::string htmlLower = ToLowerAsciiA(htmlStr);
+
+    // 1. Parse modern Google Drive <form id="download-form" ...> with hidden inputs (id, export, confirm, uuid, at, authuser)
+    size_t formScan = 0;
+    while ((formScan = htmlLower.find("<form", formScan)) != std::string::npos) {
+        size_t tagEnd = htmlLower.find('>', formScan);
+        if (tagEnd == std::string::npos) break;
+        std::string formTagOrig = htmlStr.substr(formScan, tagEnd - formScan + 1);
+        std::string formTagLow = htmlLower.substr(formScan, tagEnd - formScan + 1);
+        size_t formClose = htmlLower.find("</form", tagEnd);
+        size_t bodyEnd = (formClose != std::string::npos) ? formClose : htmlLower.size();
+
+        std::string actionAttr = ExtractHtmlAttrA(formTagOrig, formTagLow, "action");
+        std::string formIdAttr = ToLowerAsciiA(ExtractHtmlAttrA(formTagOrig, formTagLow, "id"));
+
+        std::vector<std::pair<std::string, std::string>> params;
+        bool hasConfirmOrUuid = false;
+        size_t inpScan = tagEnd + 1;
+        while (inpScan < bodyEnd && (inpScan = htmlLower.find("<input", inpScan)) != std::string::npos && inpScan < bodyEnd) {
+            size_t inpEnd = htmlLower.find('>', inpScan);
+            if (inpEnd == std::string::npos || inpEnd >= bodyEnd) break;
+            std::string inpOrig = htmlStr.substr(inpScan, inpEnd - inpScan + 1);
+            std::string inpLow = htmlLower.substr(inpScan, inpEnd - inpScan + 1);
+            std::string inpType = ToLowerAsciiA(ExtractHtmlAttrA(inpOrig, inpLow, "type"));
+            std::string inpName = ExtractHtmlAttrA(inpOrig, inpLow, "name");
+            std::string inpVal = ExtractHtmlAttrA(inpOrig, inpLow, "value");
+            if (!inpName.empty() && inpType != "submit" && inpType != "button" && inpType != "reset") {
+                std::string nameLow = ToLowerAsciiA(inpName);
+                if (nameLow == "confirm" || nameLow == "uuid") hasConfirmOrUuid = true;
+                params.push_back({ inpName, inpVal });
+            }
+            inpScan = inpEnd + 1;
+        }
+
+        std::string actionLow = ToLowerAsciiA(actionAttr);
+        bool looksLikeDownloadForm = (formIdAttr == "download-form") || hasConfirmOrUuid ||
+                                     (actionLow.find("download") != std::string::npos && !params.empty());
+        if (looksLikeDownloadForm && !params.empty()) {
+            std::wstring baseUrl = currentUrl;
+            if (!actionAttr.empty()) {
+                int wlen = MultiByteToWideChar(CP_UTF8, 0, actionAttr.c_str(), -1, NULL, 0);
+                if (wlen > 1) {
+                    std::wstring wAction(wlen - 1, 0);
+                    MultiByteToWideChar(CP_UTF8, 0, actionAttr.c_str(), -1, &wAction[0], wlen);
+                    std::vector<wchar_t> combBuf(16384, 0);
+                    DWORD combLen = (DWORD)combBuf.size();
+                    if (SUCCEEDED(UrlCombineW(currentUrl.c_str(), wAction.c_str(), combBuf.data(), &combLen, 0))) {
+                        baseUrl = combBuf.data();
+                    } else {
+                        baseUrl = wAction;
+                    }
+                }
+            } else {
+                size_t qPos = baseUrl.find(L'?');
+                if (qPos != std::wstring::npos) baseUrl = baseUrl.substr(0, qPos);
+            }
+
+            std::string queryAppend;
+            for (const auto& kv : params) {
+                if (!queryAppend.empty()) queryAppend += "&";
+                queryAppend += UrlEncodeQueryComponentA(kv.first) + "=" + UrlEncodeQueryComponentA(kv.second);
+            }
+            int qWlen = MultiByteToWideChar(CP_UTF8, 0, queryAppend.c_str(), -1, NULL, 0);
+            if (qWlen > 1) {
+                std::wstring wQuery(qWlen - 1, 0);
+                MultiByteToWideChar(CP_UTF8, 0, queryAppend.c_str(), -1, &wQuery[0], qWlen);
+                std::wstring candidate = baseUrl;
+                candidate += (candidate.find(L'?') == std::wstring::npos ? L"?" : L"&");
+                candidate += wQuery;
+                if (candidate != currentUrl) {
+                    outNextUrl = candidate;
+                    return true;
+                }
+            }
+        }
+        formScan = bodyEnd + 1;
+    }
+
+    // 2. Legacy Drive <a href="...confirm=..."> link or raw confirm= token / download_warning cookie hint
+    size_t anchorScan = 0;
+    while ((anchorScan = htmlLower.find("<a", anchorScan)) != std::string::npos) {
+        size_t tagEnd = htmlLower.find('>', anchorScan);
+        if (tagEnd == std::string::npos) break;
+        std::string hrefAttr = ExtractHtmlAttrA(htmlStr.substr(anchorScan, tagEnd - anchorScan + 1),
+                                                htmlLower.substr(anchorScan, tagEnd - anchorScan + 1), "href");
+        std::string hrefLow = ToLowerAsciiA(hrefAttr);
+        if (hrefLow.find("confirm=") != std::string::npos) {
+            int wlen = MultiByteToWideChar(CP_UTF8, 0, hrefAttr.c_str(), -1, NULL, 0);
+            if (wlen > 1) {
+                std::wstring wHref(wlen - 1, 0);
+                MultiByteToWideChar(CP_UTF8, 0, hrefAttr.c_str(), -1, &wHref[0], wlen);
+                std::vector<wchar_t> combBuf(16384, 0);
+                DWORD combLen = (DWORD)combBuf.size();
+                std::wstring candidate = SUCCEEDED(UrlCombineW(currentUrl.c_str(), wHref.c_str(), combBuf.data(), &combLen, 0))
+                    ? std::wstring(combBuf.data()) : wHref;
+                if (candidate != currentUrl) {
+                    outNextUrl = candidate;
+                    return true;
+                }
+            }
+        }
+        anchorScan = tagEnd + 1;
+    }
+
+    std::string confirmToken;
+    size_t confPos = htmlLower.find("confirm=");
+    if (confPos != std::string::npos) {
+        size_t valStart = confPos + 8;
+        size_t valEnd = htmlStr.find_first_of("&\"'<> \r\n", valStart);
+        confirmToken = (valEnd == std::string::npos) ? htmlStr.substr(valStart) : htmlStr.substr(valStart, valEnd - valStart);
+    }
+    if (confirmToken.empty() && htmlLower.find("download_warning") != std::string::npos) {
+        confirmToken = "t";
+    }
+    if (!confirmToken.empty() && ToLowerAsciiW(currentUrl).find(L"confirm=") == std::wstring::npos) {
+        int wlen = MultiByteToWideChar(CP_UTF8, 0, confirmToken.c_str(), -1, NULL, 0);
+        if (wlen > 1) {
+            std::wstring wtok(wlen - 1, 0);
+            MultiByteToWideChar(CP_UTF8, 0, confirmToken.c_str(), -1, &wtok[0], wlen);
+            outNextUrl = currentUrl;
+            outNextUrl += (outNextUrl.find(L'?') == std::wstring::npos ? L"?" : L"&");
+            outNextUrl += L"confirm=" + wtok;
+            return true;
+        }
+    }
+    return false;
 }
 
 static std::wstring NormalizeGoogleDriveUrl(const std::wstring& inUrl) {
@@ -913,7 +1228,10 @@ private:
                     L"Sec-Fetch-Site: cross-site\r\n";
         }
         if (!m_item->cookies.empty()) {
-            hdrs += L"Cookie: " + m_item->cookies + L"\r\n";
+            const std::wstring& origUrl = !m_item->originalUrl.empty() ? m_item->originalUrl : m_item->url;
+            if (ShouldSendCookiesToUrl(url, origUrl)) {
+                hdrs += L"Cookie: " + m_item->cookies + L"\r\n";
+            }
         }
         return hdrs;
     }
@@ -1011,9 +1329,15 @@ private:
 
         std::wstring actualUA = !m_item->userAgent.empty() ? m_item->userAgent
             : L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
+        std::wstring curHost = host;
+        INTERNET_PORT curPort = port;
+        std::wstring curPath = path;
+        DWORD curFlags = flags;
+        std::wstring curUrl = m_item->url;
         bool triedUAFallback = false;
-        bool useHttp2 = IsGoogleVideoUrl(m_item->url);
-        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        int redirectHops = 0;
+        bool useHttp2 = IsGoogleVideoUrl(curUrl);
+        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
         DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
                          SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
                          SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
@@ -1039,7 +1363,7 @@ private:
                 WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
             if (!hSession) return false;
             ConfigureWinHttpSession(hSession, redirectPolicy);
-            hConnect = WinHttpConnect(hSession, host.c_str(), port, 0);
+            hConnect = WinHttpConnect(hSession, curHost.c_str(), curPort, 0);
             if (!hConnect) {
                 WinHttpCloseHandle(hSession);
                 hSession = NULL;
@@ -1099,7 +1423,7 @@ private:
                     break;
                 }
 
-                HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+                HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", curPath.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, curFlags);
                 if (!hRequest) {
                     closeConn();
                     if (attempt < maxRetries && !m_isPaused && !m_isCanceled) {
@@ -1113,7 +1437,7 @@ private:
 
                 ConfigureWinHttpRequest(hRequest, secFlags, redirectPolicy, useHttp2);
 
-                std::wstring browserHdrs = BuildRequestHeaders(actualUA, m_item->url);
+                std::wstring browserHdrs = BuildRequestHeaders(actualUA, curUrl);
                 if (segEnd >= currentStart) {
                     wchar_t rangeHdr[128];
                     swprintf_s(rangeHdr, L"Range: bytes=%llu-%llu\r\n", currentStart, segEnd);
@@ -1143,7 +1467,38 @@ private:
                 DWORD scSize = sizeof(statusCode);
                 WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
 
-                if ((statusCode == 403 || statusCode == 406) && !triedUAFallback) {
+                if ((statusCode == 301 || statusCode == 302 || statusCode == 303 || statusCode == 307 || statusCode == 308) && redirectHops < 6) {
+                    std::vector<wchar_t> locHeader(8192, 0);
+                    DWORD locSize = (DWORD)(locHeader.size() * sizeof(wchar_t));
+                    if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, locHeader.data(), &locSize, WINHTTP_NO_HEADER_INDEX)) {
+                        std::vector<wchar_t> combBuf(8192, 0);
+                        DWORD combLen = (DWORD)combBuf.size();
+                        std::wstring nextUrl = SUCCEEDED(UrlCombineW(curUrl.c_str(), locHeader.data(), combBuf.data(), &combLen, 0))
+                            ? std::wstring(combBuf.data()) : std::wstring(locHeader.data());
+                        URL_COMPONENTS uc = { 0 };
+                        uc.dwStructSize = sizeof(uc);
+                        std::vector<wchar_t> nh(2048, 0), np(32768, 0);
+                        uc.lpszHostName = nh.data(); uc.dwHostNameLength = (DWORD)nh.size();
+                        uc.lpszUrlPath = np.data(); uc.dwUrlPathLength = (DWORD)np.size();
+                        if (WinHttpCrackUrl(nextUrl.c_str(), (DWORD)nextUrl.length(), 0, &uc)) {
+                            std::wstring nextHost(nh.begin(), nh.begin() + uc.dwHostNameLength);
+                            if (nextHost != curHost || uc.nPort != curPort) closeConn();
+                            curHost = nextHost;
+                            curPort = uc.nPort;
+                            curPath.assign(np.begin(), np.begin() + uc.dwUrlPathLength);
+                            curFlags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+                            curUrl = nextUrl;
+                            useHttp2 = IsGoogleVideoUrl(curUrl);
+                            redirectHops++;
+                            WinHttpCloseHandle(hRequest);
+                            if (attempt > 1) attempt--;
+                            else attempt = 0;
+                            continue;
+                        }
+                    }
+                }
+
+                if ((statusCode == 403 || statusCode == 406) && !triedUAFallback && ShouldUseCurlFallback(curUrl)) {
                     triedUAFallback = true;
                     actualUA = L"curl/8.4.0";
                     WinHttpCloseHandle(hRequest);
@@ -1153,7 +1508,9 @@ private:
 
                 if (statusCode == 401 || statusCode == 403) {
                     std::lock_guard<std::mutex> lock(*pool.segMutex);
-                    if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Address expired";
+                    if (segIdx < (int)pool.segments->size()) {
+                        (*pool.segments)[segIdx].status = (statusCode == 401) ? L"HTTP 401" : L"HTTP 403";
+                    }
                     WinHttpCloseHandle(hRequest);
                     cleanupAll();
                     return;
@@ -1162,15 +1519,16 @@ private:
                 if (statusCode != 200 && statusCode != 206) {
                     WinHttpCloseHandle(hRequest);
                     closeConn();
+                    bool willRetry = ((statusCode == 429 || statusCode >= 500) && attempt < maxRetries && !m_isPaused && !m_isCanceled);
                     {
                         std::lock_guard<std::mutex> lock(*pool.segMutex);
                         if (segIdx < (int)pool.segments->size()) {
                             wchar_t stBuf[64];
-                            swprintf_s(stBuf, L"HTTP %u", statusCode);
+                            swprintf_s(stBuf, willRetry ? L"Retrying (HTTP %u)..." : L"HTTP %u", statusCode);
                             (*pool.segments)[segIdx].status = stBuf;
                         }
                     }
-                    if ((statusCode == 429 || statusCode >= 500) && attempt < maxRetries && !m_isPaused && !m_isCanceled) {
+                    if (willRetry) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(1500 * attempt));
                         continue;
                     }
@@ -1396,8 +1754,9 @@ private:
         uint64_t totalLength = 0;
         bool supportsRanges = false;
         bool triedUAFallback = false;
+        bool sendRangeHeader = true;
 
-        for (int hop = 0; hop < 10 && !m_isPaused && !m_isCanceled; hop++) {
+        for (int hop = 0; hop < 12 && !m_isPaused && !m_isCanceled; hop++) {
             URL_COMPONENTS uc = { 0 };
             uc.dwStructSize = sizeof(uc);
             std::vector<wchar_t> hostName(2048, 0), urlPath(32768, 0);
@@ -1418,7 +1777,8 @@ private:
             if (!hRequest) { WinHttpCloseHandle(hConnect); break; }
             ConfigureWinHttpRequest(hRequest, secFlags, redirectPolicy);
 
-            std::wstring hdrs = BuildRequestHeaders(actualUA, fetchUrl) + L"Range: bytes=0-0\r\n";
+            std::wstring hdrs = BuildRequestHeaders(actualUA, fetchUrl);
+            if (sendRangeHeader) hdrs += L"Range: bytes=0-0\r\n";
             WinHttpAddRequestHeaders(hRequest, hdrs.c_str(), (DWORD)hdrs.length(), WINHTTP_ADDREQ_FLAG_ADD);
 
             if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
@@ -1430,7 +1790,12 @@ private:
 
             DWORD sc = 0, scSz = sizeof(sc);
             WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &sc, &scSz, WINHTTP_NO_HEADER_INDEX);
-            if ((sc == 403 || sc == 406) && !triedUAFallback) {
+            if (sendRangeHeader && (sc == 416 || sc == 400 || sc == 501 || (sc == 403 && IsGoogleDomainUrl(fetchUrl)))) {
+                sendRangeHeader = false;
+                WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect);
+                continue;
+            }
+            if ((sc == 403 || sc == 406) && !triedUAFallback && ShouldUseCurlFallback(fetchUrl)) {
                 triedUAFallback = true;
                 actualUA = L"curl/8.4.0";
                 WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession);
@@ -1452,13 +1817,13 @@ private:
                 }
             }
             if (sc == 206) {
-                supportsRanges = true;
                 wchar_t cr[128] = { 0 };
                 DWORD crSz = sizeof(cr);
                 if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX, cr, &crSz, WINHTTP_NO_HEADER_INDEX)) {
                     wchar_t* slash = wcschr(cr, L'/');
-                    if (slash) totalLength = _wcstoui64(slash + 1, NULL, 10);
+                    if (slash && slash[1] != L'*') totalLength = _wcstoui64(slash + 1, NULL, 10);
                 }
+                supportsRanges = (totalLength > 0);
             } else if (sc == 200) {
                 wchar_t lenH[64] = { 0 }, arH[64] = { 0 };
                 DWORD lSz = sizeof(lenH), aSz = sizeof(arH);
@@ -1595,8 +1960,10 @@ private:
         HINTERNET hRequest = NULL;
         DWORD statusCode = 0;
         bool triedUAFallback = false;
+        bool retriedWithoutRange = false;
+        int retryCount = 0;
 
-        while (redirectHops < 10 && !m_isCanceled) {
+        while (redirectHops < 12 && !m_isCanceled) {
             redirectHops++;
             URL_COMPONENTS urlComp = { 0 };
             urlComp.dwStructSize = sizeof(urlComp);
@@ -1629,23 +1996,7 @@ private:
 
             ConfigureWinHttpRequest(hRequest, secFlags, redirectPolicy);
 
-            std::wstring browserHdrs = L"User-Agent: " + actualUA + L"\r\n"
-                L"Accept: */*\r\n"
-                L"Accept-Language: en-US,en;q=0.9\r\n";
-            if (!m_item->referer.empty()) {
-                browserHdrs += L"Referer: " + m_item->referer + L"\r\n";
-            } else if (IsGoogleVideoUrl(fetchUrl)) {
-                browserHdrs += L"Referer: https://www.youtube.com/\r\n";
-            }
-            if (IsGoogleVideoUrl(fetchUrl)) {
-                browserHdrs += L"Origin: https://www.youtube.com\r\n"
-                               L"Sec-Fetch-Dest: video\r\n"
-                               L"Sec-Fetch-Mode: cors\r\n"
-                               L"Sec-Fetch-Site: cross-site\r\n";
-            }
-            if (!m_item->cookies.empty()) {
-                browserHdrs += L"Cookie: " + m_item->cookies + L"\r\n";
-            }
+            std::wstring browserHdrs = BuildRequestHeaders(actualUA, fetchUrl);
             if (startByte > 0) {
                 wchar_t rangeHdr[64];
                 swprintf_s(rangeHdr, L"Range: bytes=%llu-\r\n", startByte);
@@ -1658,6 +2009,11 @@ private:
                 !WinHttpReceiveResponse(hRequest, NULL)) {
                 WinHttpCloseHandle(hRequest);
                 WinHttpCloseHandle(hConnect);
+                if (retryCount < 3 && !m_isPaused && !m_isCanceled) {
+                    retryCount++;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1000 * retryCount));
+                    continue;
+                }
                 WinHttpCloseHandle(hSession);
                 return false;
             }
@@ -1666,8 +2022,18 @@ private:
             DWORD scSize = sizeof(statusCode);
             WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
 
-            // Bypass Cloudflare/WAF block when browser UA is blocked on non-browser TLS
-            if ((statusCode == 403 || statusCode == 406) && !triedUAFallback) {
+            if (startByte > 0 && !retriedWithoutRange &&
+                (statusCode == 416 || statusCode == 400 || (statusCode == 403 && IsGoogleDomainUrl(fetchUrl)))) {
+                retriedWithoutRange = true;
+                startByte = 0;
+                redirectHops--;
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                continue;
+            }
+
+            // Bypass Cloudflare/WAF block when browser UA is blocked on non-browser TLS (never on Google domains)
+            if ((statusCode == 403 || statusCode == 406) && !triedUAFallback && ShouldUseCurlFallback(fetchUrl)) {
                 triedUAFallback = true;
                 actualUA = L"curl/8.4.0";
                 WinHttpCloseHandle(hRequest);
@@ -1676,6 +2042,15 @@ private:
                 hSession = WinHttpOpen(actualUA.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
                 if (!hSession) return false;
                 ConfigureWinHttpSession(hSession, redirectPolicy);
+                continue;
+            }
+
+            if ((statusCode == 429 || statusCode >= 500) && retryCount < 3 && !m_isPaused && !m_isCanceled) {
+                retryCount++;
+                redirectHops--;
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000 * retryCount));
                 continue;
             }
 
@@ -1717,33 +2092,27 @@ private:
                 std::wstring ct = ctHeader;
                 std::transform(ct.begin(), ct.end(), ct.begin(), ::towlower);
                 if (ct.find(L"text/html") != std::wstring::npos && IsGoogleDriveUrl(fetchUrl)) {
-                    std::vector<char> htmlBuf(16384, 0);
-                    DWORD readHtml = 0;
-                    WinHttpReadData(hRequest, htmlBuf.data(), 16383, &readHtml);
-                    std::string htmlStr(htmlBuf.data(), readHtml);
-
-                    std::string confirmToken = "";
-                    size_t confPos = htmlStr.find("confirm=");
-                    if (confPos != std::wstring::npos) {
-                        size_t valStart = confPos + 8;
-                        size_t valEnd = htmlStr.find_first_of("&\"' \r\n", valStart);
-                        confirmToken = (valEnd == std::wstring::npos) ? htmlStr.substr(valStart) : htmlStr.substr(valStart, valEnd - valStart);
-                    }
-                    if (confirmToken.empty() && htmlStr.find("download_warning") != std::string::npos) {
-                        confirmToken = "t";
-                    }
-
-                    if (!confirmToken.empty()) {
-                        if (fetchUrl.find(L"confirm=") == std::wstring::npos) {
-                            wchar_t wtok[128];
-                            MultiByteToWideChar(CP_UTF8, 0, confirmToken.c_str(), -1, wtok, 128);
-                            fetchUrl += (fetchUrl.find(L'?') == std::wstring::npos ? L"?" : L"&");
-                            fetchUrl += L"confirm=";
-                            fetchUrl += wtok;
-                        }
+                    std::wstring nextConfirmUrl;
+                    if (TryResolveGoogleDriveConfirmUrl(hRequest, fetchUrl, nextConfirmUrl)) {
+                        fetchUrl = nextConfirmUrl;
                         WinHttpCloseHandle(hRequest);
                         WinHttpCloseHandle(hConnect);
                         continue;
+                    }
+                    std::wstring fnLow = ToLowerAsciiW(m_item->fileName);
+                    bool expectsHtml = (fnLow.size() >= 5 && fnLow.compare(fnLow.size() - 5, 5, L".html") == 0) ||
+                                       (fnLow.size() >= 4 && fnLow.compare(fnLow.size() - 4, 4, L".htm") == 0);
+                    if (!expectsHtml) {
+                        WinHttpCloseHandle(hRequest);
+                        WinHttpCloseHandle(hConnect);
+                        WinHttpCloseHandle(hSession);
+                        if (connIndex < (int)m_item->connections.size()) {
+                            m_item->connections[connIndex].status = L"Drive access/confirm error";
+                        }
+                        if (m_item->description.empty()) {
+                            m_item->description = L"Google Drive quota exceeded, login required, or access denied";
+                        }
+                        return false;
                     }
                 } else if (!IsGoogleDriveUrl(fetchUrl) &&
                            (ct.find(L"text/html") != std::wstring::npos || ct.find(L"application/json") != std::wstring::npos)) {
@@ -1811,12 +2180,22 @@ private:
         }
 
         outTotalBytes = totalLength;
+        if (connIndex == 0 && totalLength > 0 && m_item->totalBytes == 0) {
+            m_item->totalBytes = totalLength;
+        }
         if (connIndex < (int)m_item->connections.size()) {
             m_item->connections[connIndex].endByte = (totalLength > 0) ? (totalLength - 1) : 0;
             m_item->connections[connIndex].status = L"Receiving data...";
         }
 
-        HANDLE hFile = CreateFileW(tempPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ, NULL, (startByte > 0) ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        HANDLE hFile = INVALID_HANDLE_VALUE;
+        for (int waitIdx = 0; waitIdx < 10; waitIdx++) {
+            hFile = CreateFileW(tempPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, (startByte > 0) ? OPEN_ALWAYS : CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            if (hFile != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION || m_isPaused || m_isCanceled) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
         if (hFile == INVALID_HANDLE_VALUE) {
             WinHttpCloseHandle(hRequest);
             WinHttpCloseHandle(hConnect);
@@ -2829,11 +3208,12 @@ private:
         bool supportsRanges = false;
 
         int redirectHops = 0;
-        const int maxHops = 10;
+        const int maxHops = 12;
         bool probeFinished = false;
         bool triedUAFallback = false;
         bool triedOriginalUrl = false;
         bool sendRangeHeader = true;
+        int probeRetries = 0;
 
         while (redirectHops < maxHops && !m_isCanceled) {
             redirectHops++;
@@ -2866,23 +3246,7 @@ private:
 
             ConfigureWinHttpRequest(hRequest, secFlags, redirectPolicy);
 
-            std::wstring browserHdrs = L"User-Agent: " + actualUA + L"\r\n"
-                L"Accept: */*\r\n"
-                L"Accept-Language: en-US,en;q=0.9\r\n";
-            if (!m_item->referer.empty()) {
-                browserHdrs += L"Referer: " + m_item->referer + L"\r\n";
-            } else if (IsGoogleVideoUrl(fetchUrl)) {
-                browserHdrs += L"Referer: https://www.youtube.com/\r\n";
-            }
-            if (IsGoogleVideoUrl(fetchUrl)) {
-                browserHdrs += L"Origin: https://www.youtube.com\r\n"
-                               L"Sec-Fetch-Dest: video\r\n"
-                               L"Sec-Fetch-Mode: cors\r\n"
-                               L"Sec-Fetch-Site: cross-site\r\n";
-            }
-            if (!m_item->cookies.empty()) {
-                browserHdrs += L"Cookie: " + m_item->cookies + L"\r\n";
-            }
+            std::wstring browserHdrs = BuildRequestHeaders(actualUA, fetchUrl);
             if (!IsGoogleVideoUrl(fetchUrl) && sendRangeHeader) {
                 browserHdrs += L"Range: bytes=0-0\r\n";
             }
@@ -2893,6 +3257,11 @@ private:
                 !WinHttpReceiveResponse(hRequest, NULL)) {
                 WinHttpCloseHandle(hRequest);
                 WinHttpCloseHandle(hConnect);
+                if (probeRetries < 2 && !m_isPaused && !m_isCanceled) {
+                    probeRetries++;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+                    continue;
+                }
                 break;
             }
 
@@ -2900,8 +3269,18 @@ private:
             DWORD scSize = sizeof(statusCode);
             WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
 
-            // Bypass Cloudflare/WAF block when browser UA is blocked on non-browser TLS
-            if ((statusCode == 403 || statusCode == 406) && !triedUAFallback) {
+            // Retry probe without Range before UA fallback when server/GCS rejects Range: bytes=0-0
+            if (sendRangeHeader && (statusCode == 416 || statusCode == 400 || statusCode == 501 ||
+                (statusCode == 403 && IsGoogleDomainUrl(fetchUrl)))) {
+                sendRangeHeader = false;
+                redirectHops--;
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                continue;
+            }
+
+            // Bypass Cloudflare/WAF block when browser UA is blocked on non-browser TLS (never on Google domains)
+            if ((statusCode == 403 || statusCode == 406) && !triedUAFallback && ShouldUseCurlFallback(fetchUrl)) {
                 triedUAFallback = true;
                 actualUA = L"curl/8.4.0";
                 WinHttpCloseHandle(hRequest);
@@ -2926,11 +3305,12 @@ private:
                 continue;
             }
 
-            // If server rejects Range: bytes=0-0 with 416 or 400, retry probe without Range header
-            if ((statusCode == 416 || statusCode == 400) && sendRangeHeader) {
-                sendRangeHeader = false;
+            if ((statusCode == 429 || statusCode >= 500) && probeRetries < 2 && !m_isPaused && !m_isCanceled) {
+                probeRetries++;
+                redirectHops--;
                 WinHttpCloseHandle(hRequest);
                 WinHttpCloseHandle(hConnect);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1000 * probeRetries));
                 continue;
             }
 
@@ -2973,33 +3353,21 @@ private:
                 std::transform(ct.begin(), ct.end(), ct.begin(), ::towlower);
                 if (ct.find(L"text/html") != std::wstring::npos) {
                     if (IsGoogleDriveUrl(fetchUrl)) {
-                        std::vector<char> htmlBuf(16384, 0);
-                        DWORD readHtml = 0;
-                        WinHttpReadData(hRequest, htmlBuf.data(), 16383, &readHtml);
-                        std::string htmlStr(htmlBuf.data(), readHtml);
-
-                        std::string confirmToken = "";
-                        size_t confPos = htmlStr.find("confirm=");
-                        if (confPos != std::wstring::npos) {
-                            size_t valStart = confPos + 8;
-                            size_t valEnd = htmlStr.find_first_of("&\"' \r\n", valStart);
-                            confirmToken = (valEnd == std::wstring::npos) ? htmlStr.substr(valStart) : htmlStr.substr(valStart, valEnd - valStart);
-                        }
-                        if (confirmToken.empty() && htmlStr.find("download_warning") != std::string::npos) {
-                            confirmToken = "t";
-                        }
-
-                        if (!confirmToken.empty()) {
-                            if (fetchUrl.find(L"confirm=") == std::wstring::npos) {
-                                wchar_t wtok[128];
-                                MultiByteToWideChar(CP_UTF8, 0, confirmToken.c_str(), -1, wtok, 128);
-                                fetchUrl += (fetchUrl.find(L'?') == std::wstring::npos ? L"?" : L"&");
-                                fetchUrl += L"confirm=";
-                                fetchUrl += wtok;
-                            }
+                        std::wstring nextConfirmUrl;
+                        if (TryResolveGoogleDriveConfirmUrl(hRequest, fetchUrl, nextConfirmUrl)) {
+                            fetchUrl = nextConfirmUrl;
                             WinHttpCloseHandle(hRequest);
                             WinHttpCloseHandle(hConnect);
                             continue;
+                        }
+                        std::wstring fnLow = ToLowerAsciiW(m_item->fileName);
+                        bool expectsHtml = (fnLow.size() >= 5 && fnLow.compare(fnLow.size() - 5, 5, L".html") == 0) ||
+                                           (fnLow.size() >= 4 && fnLow.compare(fnLow.size() - 4, 4, L".htm") == 0);
+                        if (!expectsHtml) {
+                            m_item->description = L"Google Drive quota exceeded, login required, or access denied";
+                            WinHttpCloseHandle(hRequest);
+                            WinHttpCloseHandle(hConnect);
+                            break;
                         }
                     } else if (m_item->totalBytes > 5 * 1024 * 1024 ||
                                fetchUrl.find(L"accounts.google.com") != std::wstring::npos ||
@@ -3020,15 +3388,15 @@ private:
             }
 
             if (statusCode == 206) {
-                supportsRanges = true;
                 wchar_t contentRange[128] = { 0 };
                 DWORD crSize = sizeof(contentRange);
                 if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX, contentRange, &crSize, WINHTTP_NO_HEADER_INDEX)) {
                     wchar_t* slash = wcschr(contentRange, L'/');
-                    if (slash) {
+                    if (slash && slash[1] != L'*') {
                         totalLength = _wcstoui64(slash + 1, NULL, 10);
                     }
                 }
+                supportsRanges = (totalLength > 0);
                 probeFinished = true;
             } else if (statusCode == 200) {
                 wchar_t lenHeader[64] = { 0 };
@@ -3053,7 +3421,8 @@ private:
 
         WinHttpCloseHandle(hSession);
 
-        if (m_item->description.find(L"expired") != std::wstring::npos) {
+        if (m_item->description.find(L"expired") != std::wstring::npos ||
+            m_item->description.find(L"Google Drive") != std::wstring::npos) {
             m_item->status = DownloadStatus::Error;
             m_item->speedBytesPerSec = 0;
             m_item->timeLeftSec = 0;
@@ -3106,15 +3475,11 @@ private:
         PathCombineW(fullFilePath, m_item->savePath.c_str(), m_item->fileName.c_str());
         SHCreateDirectoryExW(NULL, m_item->savePath.c_str(), NULL);
 
-        // Determine connections count to saturate bandwidth cleanly
+        // Determine connections count to saturate bandwidth cleanly while respecting cloud CDN limits
         int numConns = 1;
         int userConns = m_item->numConnections > 0 ? m_item->numConnections : 24;
         if (!IsGoogleVideoUrl(fetchUrl) && supportsRanges && totalLength > 512 * 1024) {
-            if (IsStrictlyRateLimitedCloudUrl(fetchUrl)) {
-                numConns = (std::min)(userConns, 8);
-            } else {
-                numConns = userConns;
-            }
+            numConns = GetRecommendedMaxConnections(fetchUrl, userConns);
             int maxBySize = (int)(totalLength / (256 * 1024));
             if (maxBySize < 1) maxBySize = 1;
             if (numConns > maxBySize) numConns = maxBySize;
@@ -3353,6 +3718,7 @@ private:
             bool allSegmentsComplete = true;
             bool addressExpired = false;
             uint64_t postDownloaded = 0;
+            bool rangeRejected = false;
             for (const auto& conn : postConns) {
                 postDownloaded += conn.downloadedBytes;
                 uint64_t segLen = (conn.endByte >= conn.startByte) ? (conn.endByte - conn.startByte + 1) : 0;
@@ -3361,6 +3727,9 @@ private:
                 }
                 if (conn.status == L"Address expired" || conn.status == L"HTTP 401" || conn.status == L"HTTP 403") {
                     addressExpired = true;
+                }
+                if (conn.status == L"Range rejected" || conn.status == L"HTTP 400" || conn.status == L"HTTP 416") {
+                    rangeRejected = true;
                 }
             }
             m_item->downloadedBytes = postDownloaded;
@@ -3373,8 +3742,7 @@ private:
                 break;
             }
 
-            if (addressExpired) {
-                m_item->description = L"Address expired. Right-click -> Refresh Download Address";
+            if (addressExpired || rangeRejected) {
                 break;
             }
 
@@ -3404,14 +3772,66 @@ private:
         auto finalConns = m_item->GetConnectionsSnapshot();
         uint64_t finalDownloaded = 0;
         bool allSegmentsComplete = true;
+        bool hadExpiredAuth = false;
+        bool shouldTrySequentialFallback = false;
         for (const auto& conn : finalConns) {
             finalDownloaded += conn.downloadedBytes;
             uint64_t segLen = (conn.endByte >= conn.startByte) ? (conn.endByte - conn.startByte + 1) : 0;
             if (segLen > 0 && conn.downloadedBytes < segLen) {
                 allSegmentsComplete = false;
             }
+            if (conn.status == L"Address expired" || conn.status == L"HTTP 401" || conn.status == L"HTTP 403") {
+                hadExpiredAuth = true;
+                shouldTrySequentialFallback = true;
+            }
+            if (conn.status == L"Range rejected" || conn.status == L"HTTP 400" ||
+                conn.status == L"HTTP 416" || conn.status == L"HTTP 429" || conn.status == L"HTTP 503") {
+                shouldTrySequentialFallback = true;
+            }
         }
         m_item->downloadedBytes = finalDownloaded;
+
+        if (!m_isPaused && !m_isCanceled &&
+            !(allSegmentsComplete && (totalLength == 0 || finalDownloaded >= totalLength)) &&
+            (shouldTrySequentialFallback || IsGoogleDomainUrl(fetchUrl) || IsCloudOrProtectedUrl(fetchUrl) || finalDownloaded == 0)) {
+            {
+                std::lock_guard<std::mutex> lock(m_item->connMutex);
+                m_item->connections.clear();
+                ConnectionInfo conn;
+                conn.id = 1;
+                conn.startByte = 0;
+                conn.endByte = (totalLength > 0) ? (totalLength - 1) : 0;
+                conn.downloadedBytes = 0;
+                conn.status = L"Falling back to single stream...";
+                m_item->connections.push_back(conn);
+            }
+            m_item->downloadedBytes = 0;
+            m_item->description.clear();
+            m_item->resumeCapable = false;
+            if (m_callback) m_callback->OnProgress(m_item->id);
+
+            uint64_t seqDownloaded = 0;
+            bool seqOk = DownloadSingleStreamDirect(fetchUrl, fullFilePath, seqDownloaded, 0, L"Sequential", 0, true);
+            if (!seqOk && !m_isPaused && !m_isCanceled && !m_item->originalUrl.empty() && m_item->originalUrl != fetchUrl) {
+                seqDownloaded = 0;
+                m_item->downloadedBytes = 0;
+                seqOk = DownloadSingleStreamDirect(m_item->originalUrl, fullFilePath, seqDownloaded, 0, L"Sequential", 0, true);
+            }
+            if (seqOk) {
+                if (seqDownloaded > 0) finalDownloaded = seqDownloaded;
+                else finalDownloaded = m_item->downloadedBytes;
+                m_item->downloadedBytes = finalDownloaded;
+                uint64_t expectedTotal = (m_item->totalBytes > 0) ? m_item->totalBytes : totalLength;
+                if (expectedTotal == 0 && finalDownloaded > 0) {
+                    expectedTotal = finalDownloaded;
+                    m_item->totalBytes = finalDownloaded;
+                }
+                if (expectedTotal == 0 || finalDownloaded >= expectedTotal) {
+                    totalLength = expectedTotal;
+                    allSegmentsComplete = true;
+                }
+            }
+        }
 
         if (m_isPaused) {
             m_item->status = DownloadStatus::Paused;
@@ -3431,7 +3851,9 @@ private:
             m_item->status = DownloadStatus::Error;
             m_item->speedBytesPerSec = 0;
             m_item->timeLeftSec = 0;
-            if (m_item->description.empty() || m_item->description.find(L"expired") == std::wstring::npos) {
+            if (hadExpiredAuth && m_item->description.empty()) {
+                m_item->description = L"Address expired. Right-click -> Refresh Download Address";
+            } else if (m_item->description.empty() || m_item->description.find(L"expired") == std::wstring::npos) {
                 m_item->description = L"Network disconnected or server closed (Right-click -> Refresh or Resume)";
             }
             if (m_callback) {
