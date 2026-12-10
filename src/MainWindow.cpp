@@ -2064,6 +2064,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
 
     case WM_TIMER: {
         if (wParam == 10 && pThis) {
+            if (pThis->m_engine) pThis->m_engine->CheckpointActiveDownloads();
             pThis->RefreshListView();
         }
         return 0;
@@ -2287,7 +2288,7 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         case ID_TRAY_RESUME_ALL: {
             auto items = pThis->m_engine->GetAllItems();
             for (auto& it : items) {
-                if (it->status == DownloadStatus::Paused) {
+                if (it->status == DownloadStatus::Paused || it->status == DownloadStatus::Error) {
                     pThis->m_engine->ResumeDownload(it->id);
                 }
             }
@@ -2385,6 +2386,15 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         return 0;
     }
 
+    case WM_QUERYENDSESSION:
+        return TRUE;
+
+    case WM_ENDSESSION:
+        if (wParam && pThis && pThis->m_engine) {
+            pThis->m_engine->PrepareForShutdown();
+        }
+        return 0;
+
     case WM_CLOSE:
         if (pThis && !pThis->m_reallyExit) {
             ShowWindow(hWnd, SW_HIDE);
@@ -2395,6 +2405,9 @@ LRESULT CALLBACK MainWindow::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM 
         return 0;
 
     case WM_DESTROY:
+        if (pThis && pThis->m_engine) {
+            pThis->m_engine->PrepareForShutdown();
+        }
         RemoveClipboardFormatListener(hWnd);
         KillTimer(hWnd, 10);
         PostQuitMessage(0);

@@ -26,6 +26,7 @@
 
 #include <string>
 #include <vector>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <thread>

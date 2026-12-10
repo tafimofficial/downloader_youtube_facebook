@@ -43,14 +43,18 @@ public:
 
     void SaveDownloads();
     void LoadDownloads();
+    void CheckpointActiveDownloads();
+    void PrepareForShutdown();
 
 private:
     std::mutex m_mutex;
+    std::mutex m_saveMutex;
     std::vector<std::shared_ptr<DownloadItem>> m_items;
     std::vector<std::shared_ptr<DownloadTask>> m_tasks;
     IDownloadCallback* m_callback = nullptr;
     int m_nextId = 1;
     std::wstring m_dataFile;
+    std::atomic<uint64_t> m_lastCheckpointTick{ 0 };
 
     bool m_globalSpeedLimitEnabled = false;
     uint32_t m_globalSpeedLimitKBps = 500;

@@ -29,11 +29,50 @@ static void ConfigureWinHttpRequest(HINTERNET hRequest, DWORD secFlags, DWORD re
     if (!hRequest) return;
     DWORD http2Flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
     WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2Flag, sizeof(http2Flag));
-    DWORD readBufSize = 1024 * 1024; // 1 MB WinHTTP read buffer to maximize high-bandwidth throughput
+    DWORD readBufSize = 512 * 1024; // 512 KB kernel buffer keeps TCP window open without bursty read stalls
     WinHttpSetOption(hRequest, WINHTTP_OPTION_READ_BUFFER_SIZE, &readBufSize, sizeof(readBufSize));
     WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
     WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
 }
+
+class SpeedTracker {
+public:
+    explicit SpeedTracker(uint64_t initialBytes = 0) {
+        Reset(initialBytes);
+    }
+
+    void Reset(uint64_t initialBytes = 0) {
+        m_samples.clear();
+        m_smoothedBps = 0.0;
+        m_samples.emplace_back(std::chrono::steady_clock::now(), initialBytes);
+    }
+
+    double Update(uint64_t totalDownloadedBytes) {
+        auto now = std::chrono::steady_clock::now();
+        m_samples.emplace_back(now, totalDownloadedBytes);
+
+        // Maintain a trailing 2.5s sliding window so transient burst/seek jitter doesn't swing UI speed
+        while (m_samples.size() > 2) {
+            auto ageMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - m_samples.front().first).count();
+            if (ageMs > 2500) {
+                m_samples.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        double windowSec = std::chrono::duration<double>(now - m_samples.front().first).count();
+        if (windowSec >= 0.4 && m_samples.back().second >= m_samples.front().second) {
+            double windowBps = (double)(m_samples.back().second - m_samples.front().second) / windowSec;
+            m_smoothedBps = (m_smoothedBps <= 1.0) ? windowBps : (m_smoothedBps * 0.65 + windowBps * 0.35);
+        }
+        return m_smoothedBps;
+    }
+
+private:
+    std::deque<std::pair<std::chrono::steady_clock::time_point, uint64_t>> m_samples;
+    double m_smoothedBps = 0.0;
+};
 
 static bool DownloadComponentFile(const std::wstring& url, const std::wstring& destPath) {
     HINTERNET hSession = WinHttpOpen(L"TafimIDM/2.0",
@@ -793,6 +832,28 @@ public:
         }
     }
 
+    void PauseForShutdown() {
+        m_isPaused = true;
+        if (m_hChildProcess) {
+            TerminateProcess(m_hChildProcess, 0);
+            CloseHandle(m_hChildProcess);
+            m_hChildProcess = NULL;
+        }
+        if (m_mainThread.joinable()) {
+            m_mainThread.join();
+        }
+        for (auto& t : m_workerThreads) {
+            if (t.joinable()) t.join();
+        }
+        m_workerThreads.clear();
+        m_isRunning = false;
+        if (m_item && (m_item->status == DownloadStatus::Downloading || m_item->status == DownloadStatus::Connecting || m_item->status == DownloadStatus::Queued)) {
+            m_item->status = DownloadStatus::Paused;
+            m_item->speedBytesPerSec = 0;
+            m_item->timeLeftSec = 0;
+        }
+    }
+
     void Stop() {
         m_isPaused = true;
         m_isCanceled = true;
@@ -828,7 +889,8 @@ private:
         std::vector<ConnectionInfo>* segments = nullptr;
         std::mutex* segMutex = nullptr;
         std::atomic<uint64_t>* aggBytes = nullptr;
-        int maxAllowedSegments = 48;
+        int initialWorkers = 16;
+        int maxAllowedSegments = 24;
         int dashTargetSlot = -1; // 0 = video, 1 = audio, -1 = main download
         bool enforceSpeedLimit = true;
     };
@@ -860,19 +922,38 @@ private:
         auto& segs = *pool.segments;
         if ((int)segs.size() >= pool.maxAllowedSegments) return -1;
 
-        int bestIdx = -1;
-        uint64_t maxRemaining = 0;
+        auto now = std::chrono::steady_clock::now();
+        int activeWorkers = 0;
+        int stalledIdx = -1;
+        uint64_t maxStalledRem = 0;
+        int bestTailIdx = -1;
+        uint64_t maxTailRem = 0;
+
         for (int i = 0; i < (int)segs.size(); i++) {
             const auto& c = segs[i];
             if (c.endByte < c.startByte) continue;
             uint64_t curPos = c.startByte + c.downloadedBytes;
             if (curPos > c.endByte) continue;
+            bool isActive = (c.status == L"Receiving data..." || c.status == L"Connecting..." || c.status == L"Send GET...");
+            if (!isActive) continue;
+
+            activeWorkers++;
             uint64_t rem = (c.endByte + 1) - curPos;
-            if (rem >= 512 * 1024 && rem > maxRemaining &&
-                (c.status == L"Receiving data..." || c.status == L"Connecting..." || c.status == L"Send GET...")) {
-                maxRemaining = rem;
-                bestIdx = i;
+            auto stallMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - c.lastProgressTime).count();
+
+            // Prefer splitting chunks that stalled >= 1.5s; otherwise only split >= 2 MB tails once half the pool is idle
+            if (rem >= 512 * 1024 && stallMs >= 1500 && rem > maxStalledRem) {
+                maxStalledRem = rem;
+                stalledIdx = i;
+            } else if (rem >= 2ULL * 1024 * 1024 && rem > maxTailRem) {
+                maxTailRem = rem;
+                bestTailIdx = i;
             }
+        }
+
+        int bestIdx = stalledIdx;
+        if (bestIdx < 0 && activeWorkers <= (std::max)(2, pool.initialWorkers / 2)) {
+            bestIdx = bestTailIdx;
         }
         if (bestIdx < 0) return -1;
 
@@ -893,6 +974,7 @@ private:
         stolen.endByte = oldEnd;
         stolen.downloadedBytes = 0;
         stolen.status = L"Connecting...";
+        stolen.lastProgressTime = now;
         segs.push_back(stolen);
         return (int)segs.size() - 1;
     }
@@ -944,7 +1026,7 @@ private:
             return true;
         };
 
-        std::vector<char> buffer(1024 * 1024); // 1 MB per-worker read buffer
+        std::vector<char> buffer(256 * 1024); // 256 KB per-worker reads prevent burst spikes & keep speed smooth
         int segIdx = initialSegIndex;
         const int maxRetries = 10;
 
@@ -1182,6 +1264,7 @@ private:
                         if (segIdx < (int)pool.segments->size()) {
                             auto& seg = (*pool.segments)[segIdx];
                             seg.downloadedBytes += bytesWritten;
+                            if (bytesWritten > 0) seg.lastProgressTime = std::chrono::steady_clock::now();
                             if (seg.endByte >= seg.startByte && (seg.startByte + seg.downloadedBytes) >= (seg.endByte + 1)) {
                                 seg.status = L"Complete";
                                 finishedChunkNow = true;
@@ -1249,6 +1332,7 @@ private:
         }
 
         closeConn();
+        FlushFileBuffers(hFile);
         CloseHandle(hFile);
     }
 
@@ -1407,13 +1491,15 @@ private:
         pool.segments = &subSegs;
         pool.segMutex = &subMutex;
         pool.aggBytes = &aggBytes;
-        pool.maxAllowedSegments = (std::max)(16, nSegs * 2);
+        pool.initialWorkers = nSegs;
+        pool.maxAllowedSegments = nSegs + (std::min)(6, nSegs);
         pool.dashTargetSlot = connSlotIndex;
         pool.enforceSpeedLimit = true;
 
         std::vector<std::thread> workers;
         for (int i = 0; i < nSegs; i++) {
             workers.emplace_back(&DownloadTask::RunSegmentedWorker, this, i, finalHost, finalPort, finalPath, finalFlags, tempPath, pool);
+            if (i + 1 < nSegs) std::this_thread::sleep_for(std::chrono::milliseconds(15));
         }
         for (auto& w : workers) {
             if (w.joinable()) w.join();
@@ -1722,14 +1808,14 @@ private:
             SetEndOfFile(hFile); // Truncate to 0 so stale or over-allocated bytes are removed
         }
 
-        std::vector<char> buffer(1024 * 1024); // 1 MB buffer for maximum line-rate throughput
+        std::vector<char> buffer(256 * 1024); // 256 KB smooth read chunks
         DWORD bytesRead = 0;
         uint64_t currentDownloaded = startByte;
         auto windowStartTime = std::chrono::steady_clock::now();
         uint64_t bytesReadInWindow = 0;
 
-        auto lastSpeedTime = std::chrono::steady_clock::now();
-        uint64_t lastSpeedDownloaded = currentDownloaded;
+        SpeedTracker speedTracker(currentDownloaded);
+        auto lastCallbackTime = std::chrono::steady_clock::now();
 
         while (!m_isPaused && !m_isCanceled) {
             // Speed limiting throttling
@@ -1782,21 +1868,20 @@ private:
             }
 
             auto nowTime = std::chrono::steady_clock::now();
-            double speedElapsed = std::chrono::duration<double>(nowTime - lastSpeedTime).count();
-            if (speedElapsed >= 0.5) {
-                double speed = (currentDownloaded >= lastSpeedDownloaded) ? ((double)(currentDownloaded - lastSpeedDownloaded) / speedElapsed) : 0.0;
-                m_item->speedBytesPerSec = (m_item->speedBytesPerSec * 0.7) + (speed * 0.3);
+            double speedElapsed = std::chrono::duration<double>(nowTime - lastCallbackTime).count();
+            if (speedElapsed >= 0.25) {
+                m_item->speedBytesPerSec = speedTracker.Update(currentDownloaded);
                 if (m_item->speedBytesPerSec > 1.0 && m_item->totalBytes > currentDownloaded) {
                     m_item->timeLeftSec = (double)(m_item->totalBytes - currentDownloaded) / m_item->speedBytesPerSec;
                 } else {
                     m_item->timeLeftSec = 0.0;
                 }
-                lastSpeedDownloaded = currentDownloaded;
-                lastSpeedTime = nowTime;
+                lastCallbackTime = nowTime;
                 if (m_callback) m_callback->OnProgress(m_item->id);
             }
         }
 
+        FlushFileBuffers(hFile);
         CloseHandle(hFile);
         WinHttpCloseHandle(hRequest);
         WinHttpCloseHandle(hConnect);
@@ -1855,26 +1940,18 @@ private:
         m_item->status = DownloadStatus::Downloading;
         if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Downloading);
 
-        auto lastTime = std::chrono::steady_clock::now();
-        uint64_t lastDownloaded = 0;
+        SpeedTracker speedTracker(m_item->downloadedBytes + m_item->audioDownloadedBytes);
 
         while (m_isRunning && !m_isPaused && !m_isCanceled && (!vDone || !aDone)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
             uint64_t currentDownloaded = m_item->downloadedBytes + m_item->audioDownloadedBytes;
-            auto now = std::chrono::steady_clock::now();
-            double elapsed = std::chrono::duration<double>(now - lastTime).count();
-            if (elapsed >= 0.5) {
-                double speed = (currentDownloaded >= lastDownloaded) ? ((double)(currentDownloaded - lastDownloaded) / elapsed) : 0.0;
-                m_item->speedBytesPerSec = (m_item->speedBytesPerSec * 0.7) + (speed * 0.3);
-                uint64_t totalCombined = m_item->GetCombinedTotalBytes();
-                if (m_item->speedBytesPerSec > 1.0 && totalCombined > currentDownloaded) {
-                    m_item->timeLeftSec = (double)(totalCombined - currentDownloaded) / m_item->speedBytesPerSec;
-                } else {
-                    m_item->timeLeftSec = 0.0;
-                }
-                lastDownloaded = currentDownloaded;
-                lastTime = now;
+            m_item->speedBytesPerSec = speedTracker.Update(currentDownloaded);
+            uint64_t totalCombined = m_item->GetCombinedTotalBytes();
+            if (m_item->speedBytesPerSec > 1.0 && totalCombined > currentDownloaded) {
+                m_item->timeLeftSec = (double)(totalCombined - currentDownloaded) / m_item->speedBytesPerSec;
+            } else {
+                m_item->timeLeftSec = 0.0;
             }
 
             if (m_callback) m_callback->OnProgress(m_item->id);
@@ -2333,8 +2410,8 @@ private:
             }
         }
 
-        int ytdlpConns = (m_item->numConnections > 0) ? (std::min)(32, (std::max)(8, m_item->numConnections)) : 16;
-        std::wstring perfArgs = L" -N " + std::to_wstring(ytdlpConns) + L" --buffer-size 256K --retries 10 --fragment-retries 10";
+        int ytdlpConns = (m_item->numConnections > 0) ? (std::min)(8, (std::max)(4, m_item->numConnections)) : 8;
+        std::wstring perfArgs = L" -c -N " + std::to_wstring(ytdlpConns) + L" --buffer-size 256K --retries 10 --fragment-retries 10";
         if (IsYouTubeWatchUrl(videoUrl) || IsGoogleVideoUrl(videoUrl)) {
             perfArgs += L" --http-chunk-size 10M";
         }
@@ -2724,6 +2801,7 @@ private:
         const int maxHops = 10;
         bool probeFinished = false;
         bool triedUAFallback = false;
+        bool triedOriginalUrl = false;
         bool sendRangeHeader = true;
 
         while (redirectHops < maxHops && !m_isCanceled) {
@@ -2755,10 +2833,7 @@ private:
                 break;
             }
 
-            DWORD http2Flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2Flag, sizeof(http2Flag));
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+            ConfigureWinHttpRequest(hRequest, secFlags, redirectPolicy);
 
             std::wstring browserHdrs = L"User-Agent: " + actualUA + L"\r\n"
                 L"Accept: */*\r\n"
@@ -2804,6 +2879,19 @@ private:
                 hSession = WinHttpOpen(actualUA.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
                 if (!hSession) break;
                 ConfigureWinHttpSession(hSession, redirectPolicy);
+                continue;
+            }
+
+            // If a saved redirect CDN URL expired across a PC reboot/restart, automatically re-resolve originalUrl
+            if ((statusCode == 401 || statusCode == 403 || statusCode == 404 || statusCode == 410) &&
+                !m_item->originalUrl.empty() && fetchUrl != m_item->originalUrl && !triedOriginalUrl) {
+                triedOriginalUrl = true;
+                fetchUrl = m_item->originalUrl;
+                triedUAFallback = false;
+                sendRangeHeader = true;
+                redirectHops = 0;
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
                 continue;
             }
 
@@ -2946,6 +3034,20 @@ private:
             return;
         }
 
+        // Preserve partial segments if resuming and the server probe failed (e.g. offline immediately after boot)
+        if (!probeFinished && m_item->downloadedBytes > 0) {
+            m_item->status = DownloadStatus::Error;
+            m_item->speedBytesPerSec = 0;
+            m_item->timeLeftSec = 0;
+            m_item->description = L"Unable to reconnect for resume. Click Resume or Refresh Download Address.";
+            if (m_callback) {
+                m_callback->OnProgress(m_item->id);
+                m_callback->OnFinished(m_item->id, false, m_item->description);
+            }
+            m_isRunning = false;
+            return;
+        }
+
         // YouTube clen parameter fallback
         if (totalLength == 0) {
             size_t clenPos = fetchUrl.find(L"clen=");
@@ -2959,6 +3061,9 @@ private:
             }
         }
 
+        if (m_item->originalUrl.empty()) {
+            m_item->originalUrl = m_item->url;
+        }
         m_item->url = fetchUrl;
         if (totalLength > 0) {
             m_item->totalBytes = totalLength;
@@ -3034,11 +3139,20 @@ private:
             return;
         }
 
-        // Multi-connection accelerated download with dynamic tail work-stealing
+        // Multi-connection accelerated download with dynamic tail work-stealing & reboot resume
         auto initConnsSnap = m_item->GetConnectionsSnapshot();
-        bool isResuming = (m_item->resumeCapable && !initConnsSnap.empty() && m_item->downloadedBytes > 0);
+        uint64_t connsSavedTotal = 0;
+        for (const auto& c : initConnsSnap) connsSavedTotal += c.downloadedBytes;
+        if (m_item->downloadedBytes == 0 && connsSavedTotal > 0) {
+            m_item->downloadedBytes = connsSavedTotal;
+        }
+
+        WIN32_FILE_ATTRIBUTE_DATA partialFad = {};
+        bool partialExists = (GetFileAttributesExW(fullFilePath, GetFileExInfoStandard, &partialFad) != FALSE);
+        uint64_t diskSize = partialExists ? (((uint64_t)partialFad.nFileSizeHigh << 32) | partialFad.nFileSizeLow) : 0;
+
+        bool isResuming = (m_item->resumeCapable && !initConnsSnap.empty() && m_item->downloadedBytes > 0 && partialExists && diskSize > 0);
         if (isResuming && totalLength > 0) {
-            // Validate sorted ranges so dynamically stolen sub-segments form a contiguous partition of [0, totalLength - 1]
             std::vector<std::pair<uint64_t, uint64_t>> ranges;
             ranges.reserve(initConnsSnap.size());
             for (const auto& c : initConnsSnap) {
@@ -3089,8 +3203,23 @@ private:
                 CloseHandle(hFile);
             }
         } else {
+            if (totalLength > 200 * 1024 && diskSize < totalLength) {
+                HANDLE hFile = CreateFileW(fullFilePath, GENERIC_WRITE | GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+                if (hFile != INVALID_HANDLE_VALUE) {
+                    DWORD dwReturned = 0;
+                    DeviceIoControl(hFile, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &dwReturned, NULL);
+                    LARGE_INTEGER li;
+                    li.QuadPart = totalLength;
+                    SetFilePointerEx(hFile, li, NULL, FILE_BEGIN);
+                    SetEndOfFile(hFile);
+                    CloseHandle(hFile);
+                }
+            }
+            auto now = std::chrono::steady_clock::now();
             std::lock_guard<std::mutex> lock(m_item->connMutex);
             for (auto& conn : m_item->connections) {
+                conn.lastProgressTime = now;
                 uint64_t segLen = (conn.endByte >= conn.startByte) ? (conn.endByte - conn.startByte + 1) : 0;
                 if (segLen > 0 && conn.downloadedBytes >= segLen) {
                     conn.status = L"Complete";
@@ -3112,7 +3241,8 @@ private:
             m_workerThreads.clear();
             m_workerThreads.resize(cycleConns.size());
 
-            // Spawn connection worker threads ONLY for incomplete chunks!
+            // Spawn connection worker threads ONLY for incomplete chunks, slightly staggered to prevent TCP SYN/TLS burst drops
+            bool spawnedAny = false;
             for (int i = 0; i < (int)cycleConns.size(); i++) {
                 uint64_t segLen = (cycleConns[i].endByte >= cycleConns[i].startByte) ?
                     (cycleConns[i].endByte - cycleConns[i].startByte + 1) : 0;
@@ -3123,14 +3253,20 @@ private:
                 }
                 {
                     std::lock_guard<std::mutex> lock(m_item->connMutex);
-                    if (i < (int)m_item->connections.size()) m_item->connections[i].status = L"Connecting...";
+                    if (i < (int)m_item->connections.size()) {
+                        m_item->connections[i].status = L"Connecting...";
+                        m_item->connections[i].lastProgressTime = std::chrono::steady_clock::now();
+                    }
+                }
+                if (spawnedAny && !m_isPaused && !m_isCanceled) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
                 }
                 m_workerThreads[i] = std::thread(&DownloadTask::WorkerThread, this, i, finalHost, finalPort, finalPath, finalFlags, fullFilePath);
+                spawnedAny = true;
             }
 
-            // Speed & progress monitor loop
-            auto lastTime = std::chrono::steady_clock::now();
-            uint64_t lastDownloaded = m_item->downloadedBytes;
+            // Smooth sliding-window speed & progress monitor loop
+            SpeedTracker speedTracker(m_item->downloadedBytes);
 
             while (m_isRunning && !m_isPaused && !m_isCanceled) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -3157,19 +3293,11 @@ private:
                 }
 
                 m_item->downloadedBytes = currentDownloaded;
-
-                auto now = std::chrono::steady_clock::now();
-                double elapsed = std::chrono::duration<double>(now - lastTime).count();
-                if (elapsed >= 0.5) {
-                    double speed = (currentDownloaded >= lastDownloaded) ? ((double)(currentDownloaded - lastDownloaded) / elapsed) : 0.0;
-                    m_item->speedBytesPerSec = (m_item->speedBytesPerSec * 0.7) + (speed * 0.3);
-                    if (m_item->speedBytesPerSec > 1.0 && m_item->totalBytes > currentDownloaded) {
-                        m_item->timeLeftSec = (double)(m_item->totalBytes - currentDownloaded) / m_item->speedBytesPerSec;
-                    } else {
-                        m_item->timeLeftSec = 0.0;
-                    }
-                    lastDownloaded = currentDownloaded;
-                    lastTime = now;
+                m_item->speedBytesPerSec = speedTracker.Update(currentDownloaded);
+                if (m_item->speedBytesPerSec > 1.0 && m_item->totalBytes > currentDownloaded) {
+                    m_item->timeLeftSec = (double)(m_item->totalBytes - currentDownloaded) / m_item->speedBytesPerSec;
+                } else {
+                    m_item->timeLeftSec = 0.0;
                 }
 
                 if (m_callback) m_callback->OnProgress(m_item->id);
@@ -3286,10 +3414,12 @@ private:
 
     void WorkerThread(int connIndex, const std::wstring host, INTERNET_PORT port, const std::wstring path, DWORD flags, const std::wstring filePath) {
         if (!m_item) return;
+        int initWorkers = (m_item->numConnections > 0) ? m_item->numConnections : 16;
         SegmentPoolConfig pool;
         pool.segments = &m_item->connections;
         pool.segMutex = &m_item->connMutex;
-        pool.maxAllowedSegments = (std::max)(32, (m_item->numConnections > 0 ? m_item->numConnections : 16) * 3);
+        pool.initialWorkers = initWorkers;
+        pool.maxAllowedSegments = initWorkers + (std::min)(8, initWorkers);
         pool.dashTargetSlot = -1;
         pool.enforceSpeedLimit = true;
         RunSegmentedWorker(connIndex, host, port, path, flags, filePath, pool);
@@ -3320,10 +3450,7 @@ DownloadEngine::DownloadEngine() {
 }
 
 DownloadEngine::~DownloadEngine() {
-    SaveDownloads();
-    for (auto& task : m_tasks) {
-        if (task) task->Stop();
-    }
+    PrepareForShutdown();
 }
 
 std::shared_ptr<DownloadTask> DownloadEngine::FindTask(int id) {
@@ -3337,58 +3464,61 @@ int DownloadEngine::AddDownload(const std::wstring& url, const std::wstring& sav
     const std::wstring& userAgent, const std::wstring& cookies, const std::wstring& referer,
     const std::wstring& audioUrl, bool isDash, int qualityHeight,
     bool audioOnly, const std::wstring& audioFormat, const std::wstring& audioBitrate) {
-    std::lock_guard<std::mutex> lock(m_mutex);
+    int newId = 0;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
 
-    auto item = std::make_shared<DownloadItem>();
-    item->id = m_nextId++;
-    item->url = url;
-    item->audioUrl = audioUrl;
-    item->audioOnly = audioOnly;
-    item->audioFormat = NormalizeAudioFormat(audioFormat);
-    item->audioBitrate = audioBitrate.empty() ? L"320" : audioBitrate;
-    item->isDash = audioOnly ? false : (isDash || !audioUrl.empty());
-    item->qualityHeight = audioOnly ? 0 : qualityHeight;
-    item->savePath = saveFolder;
-    item->category = audioOnly ? L"Music" : category;
-    item->userAgent = userAgent;
-    item->cookies = cookies;
-    item->referer = referer;
+        auto item = std::make_shared<DownloadItem>();
+        item->id = m_nextId++;
+        item->url = url;
+        item->originalUrl = url;
+        item->audioUrl = audioUrl;
+        item->audioOnly = audioOnly;
+        item->audioFormat = NormalizeAudioFormat(audioFormat);
+        item->audioBitrate = audioBitrate.empty() ? L"320" : audioBitrate;
+        item->isDash = audioOnly ? false : (isDash || !audioUrl.empty());
+        item->qualityHeight = audioOnly ? 0 : qualityHeight;
+        item->savePath = saveFolder;
+        item->category = audioOnly ? L"Music" : category;
+        item->userAgent = userAgent;
+        item->cookies = cookies;
+        item->referer = referer;
 
-    if (!customFilename.empty()) {
-        item->fileName = customFilename;
-    } else if (audioOnly) {
-        std::wstring ext = GetAudioOutputExtension(item->audioFormat);
-        item->fileName = L"audio." + ext;
-    } else {
-        // Extract filename from URL
-        size_t lastSlash = url.find_last_of(L"/\\");
-        if (lastSlash != std::wstring::npos && lastSlash + 1 < url.length()) {
-            std::wstring f = url.substr(lastSlash + 1);
-            size_t qmark = f.find(L'?');
-            if (qmark != std::wstring::npos) f = f.substr(0, qmark);
-            item->fileName = f.empty() ? L"download.bin" : f;
+        if (!customFilename.empty()) {
+            item->fileName = customFilename;
+        } else if (audioOnly) {
+            std::wstring ext = GetAudioOutputExtension(item->audioFormat);
+            item->fileName = L"audio." + ext;
         } else {
-            item->fileName = L"download.bin";
+            size_t lastSlash = url.find_last_of(L"/\\");
+            if (lastSlash != std::wstring::npos && lastSlash + 1 < url.length()) {
+                std::wstring f = url.substr(lastSlash + 1);
+                size_t qmark = f.find(L'?');
+                if (qmark != std::wstring::npos) f = f.substr(0, qmark);
+                item->fileName = f.empty() ? L"download.bin" : f;
+            } else {
+                item->fileName = L"download.bin";
+            }
         }
+
+        UpdateItemCategoryFromExt(item.get());
+
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        wchar_t dateBuf[64];
+        swprintf_s(dateBuf, L"%04d-%02d-%02d %02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+        item->dateAdded = dateBuf;
+        item->lastTryDate = dateBuf;
+
+        item->speedLimitEnabled = m_globalSpeedLimitEnabled;
+        item->speedLimitKBps = m_globalSpeedLimitKBps;
+        item->numConnections = m_defaultNumConnections;
+
+        m_items.push_back(item);
+        newId = item->id;
     }
-
-    UpdateItemCategoryFromExt(item.get());
-
-    // Timestamp
-    SYSTEMTIME st;
-    GetLocalTime(&st);
-    wchar_t dateBuf[64];
-    swprintf_s(dateBuf, L"%04d-%02d-%02d %02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
-    item->dateAdded = dateBuf;
-    item->lastTryDate = dateBuf;
-
-    item->speedLimitEnabled = m_globalSpeedLimitEnabled;
-    item->speedLimitKBps = m_globalSpeedLimitKBps;
-    item->numConnections = m_defaultNumConnections;
-
-    m_items.push_back(item);
     SaveDownloads();
-    return item->id;
+    return newId;
 }
 
 int DownloadEngine::AddLocalAudioExtraction(const std::wstring& sourceFilePath, const std::wstring& saveFolder,
@@ -3429,8 +3559,11 @@ bool DownloadEngine::StartDownload(int downloadId) {
 }
 
 bool DownloadEngine::PauseDownload(int downloadId) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto task = FindTask(downloadId);
+    std::shared_ptr<DownloadTask> task;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        task = FindTask(downloadId);
+    }
     if (task) {
         task->Pause();
         SaveDownloads();
@@ -3441,25 +3574,26 @@ bool DownloadEngine::PauseDownload(int downloadId) {
 
 bool DownloadEngine::ResumeDownload(int downloadId) {
     std::lock_guard<std::mutex> lock(m_mutex);
+    auto item = GetItem(downloadId);
+    if (!item || item->status == DownloadStatus::Complete) return false;
+    item->description = L"";
     auto task = FindTask(downloadId);
     if (task) {
         task->Start();
         return true;
-    } else {
-        auto item = GetItem(downloadId);
-        if (item) {
-            task = std::make_shared<DownloadTask>(item, m_callback);
-            m_tasks.push_back(task);
-            task->Start();
-            return true;
-        }
     }
-    return false;
+    task = std::make_shared<DownloadTask>(item, m_callback);
+    m_tasks.push_back(task);
+    task->Start();
+    return true;
 }
 
 bool DownloadEngine::CancelDownload(int downloadId) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto task = FindTask(downloadId);
+    std::shared_ptr<DownloadTask> task;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        task = FindTask(downloadId);
+    }
     if (task) {
         task->Cancel();
         SaveDownloads();
@@ -3469,56 +3603,69 @@ bool DownloadEngine::CancelDownload(int downloadId) {
 }
 
 bool DownloadEngine::DeleteDownload(int downloadId, bool deleteFile) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto task = FindTask(downloadId);
-    if (task) {
-        task->Stop();
-    }
-    // Remove from tasks
-    m_tasks.erase(std::remove_if(m_tasks.begin(), m_tasks.end(), [downloadId](const std::shared_ptr<DownloadTask>& t) {
-        return t && t->GetId() == downloadId;
-    }), m_tasks.end());
-
-    // Remove from items
-    for (auto it = m_items.begin(); it != m_items.end(); ++it) {
-        if ((*it)->id == downloadId) {
-            if (deleteFile) {
-                wchar_t fullPath[MAX_PATH];
-                PathCombineW(fullPath, (*it)->savePath.c_str(), (*it)->fileName.c_str());
-                DeleteFileW(fullPath);
-            }
-            m_items.erase(it);
-            SaveDownloads();
-            return true;
+    std::shared_ptr<DownloadTask> task;
+    std::wstring delFilePath;
+    bool found = false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        task = FindTask(downloadId);
+        if (task) {
+            task->Stop();
         }
+        m_tasks.erase(std::remove_if(m_tasks.begin(), m_tasks.end(), [downloadId](const std::shared_ptr<DownloadTask>& t) {
+            return t && t->GetId() == downloadId;
+        }), m_tasks.end());
+
+        for (auto it = m_items.begin(); it != m_items.end(); ++it) {
+            if ((*it)->id == downloadId) {
+                if (deleteFile) {
+                    wchar_t fullPath[MAX_PATH];
+                    PathCombineW(fullPath, (*it)->savePath.c_str(), (*it)->fileName.c_str());
+                    delFilePath = fullPath;
+                }
+                m_items.erase(it);
+                found = true;
+                break;
+            }
+        }
+    }
+    if (found) {
+        if (!delFilePath.empty()) DeleteFileW(delFilePath.c_str());
+        SaveDownloads();
+        return true;
     }
     return false;
 }
 
 bool DownloadEngine::UpdateDownloadUrl(int downloadId, const std::wstring& newUrl) {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    auto item = GetItem(downloadId);
-    if (!item || newUrl.empty()) return false;
+    if (newUrl.empty()) return false;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        auto item = GetItem(downloadId);
+        if (!item) return false;
 
-    auto task = FindTask(downloadId);
-    if (task) {
-        task->Stop();
-    }
-    m_tasks.erase(std::remove_if(m_tasks.begin(), m_tasks.end(), [downloadId](const std::shared_ptr<DownloadTask>& t) {
-        return t && t->GetId() == downloadId;
-    }), m_tasks.end());
+        auto task = FindTask(downloadId);
+        if (task) {
+            task->Stop();
+        }
+        m_tasks.erase(std::remove_if(m_tasks.begin(), m_tasks.end(), [downloadId](const std::shared_ptr<DownloadTask>& t) {
+            return t && t->GetId() == downloadId;
+        }), m_tasks.end());
 
-    item->url = newUrl;
-    if (item->status == DownloadStatus::Error) {
-        item->status = DownloadStatus::Paused;
-    }
-    item->description = L"";
-    for (auto& conn : item->connections) {
-        uint64_t segLen = (conn.endByte >= conn.startByte) ? (conn.endByte - conn.startByte + 1) : 0;
-        if (segLen > 0 && conn.downloadedBytes >= segLen) {
-            conn.status = L"Complete";
-        } else {
-            conn.status = L"Paused";
+        item->url = newUrl;
+        item->originalUrl = newUrl;
+        if (item->status == DownloadStatus::Error) {
+            item->status = DownloadStatus::Paused;
+        }
+        item->description = L"";
+        std::lock_guard<std::mutex> clock(item->connMutex);
+        for (auto& conn : item->connections) {
+            uint64_t segLen = (conn.endByte >= conn.startByte) ? (conn.endByte - conn.startByte + 1) : 0;
+            if (segLen > 0 && conn.downloadedBytes >= segLen) {
+                conn.status = L"Complete";
+            } else {
+                conn.status = L"Paused";
+            }
         }
     }
     SaveDownloads();
@@ -3568,22 +3715,55 @@ static std::wstring UnescapeField(const std::wstring& str) {
     return out;
 }
 
+void DownloadEngine::CheckpointActiveDownloads() {
+    uint64_t nowMs = GetTickCount64();
+    uint64_t prev = m_lastCheckpointTick.load();
+    if (nowMs - prev < 3000) return;
+
+    bool hasActive = false;
+    auto itemsSnap = GetAllItems();
+    for (const auto& item : itemsSnap) {
+        if (item && (item->status == DownloadStatus::Downloading || item->status == DownloadStatus::Connecting)) {
+            hasActive = true;
+            break;
+        }
+    }
+    if (!hasActive) return;
+
+    m_lastCheckpointTick.store(nowMs);
+    SaveDownloads();
+}
+
+void DownloadEngine::PrepareForShutdown() {
+    std::vector<std::shared_ptr<DownloadTask>> tasksSnap;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        tasksSnap = m_tasks;
+    }
+    for (auto& task : tasksSnap) {
+        if (task) task->PauseForShutdown();
+    }
+    SaveDownloads();
+}
+
 void DownloadEngine::SaveDownloads() {
     if (m_dataFile.empty()) return;
+    std::lock_guard<std::mutex> saveLock(m_saveMutex);
 
-    HANDLE hFile = CreateFileW(m_dataFile.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    auto itemsSnap = GetAllItems();
+    std::wstring tmpPath = m_dataFile + L".tmp";
+    HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (hFile == INVALID_HANDLE_VALUE) return;
 
-    // Write UTF-16LE BOM
     WORD bom = 0xFEFF;
     DWORD written = 0;
     WriteFile(hFile, &bom, sizeof(bom), &written, NULL);
 
     std::wstring content;
-    for (const auto& item : m_items) {
+    for (const auto& item : itemsSnap) {
         if (!item) continue;
         int statusVal = (int)item->status;
-        if (item->status == DownloadStatus::Downloading || item->status == DownloadStatus::Connecting) {
+        if (item->status == DownloadStatus::Downloading || item->status == DownloadStatus::Connecting || item->status == DownloadStatus::Queued) {
             statusVal = (int)DownloadStatus::Paused;
         }
 
@@ -3619,7 +3799,8 @@ void DownloadEngine::SaveDownloads() {
            << item->qualityHeight << L"\t"
            << (item->audioOnly ? 1 : 0) << L"\t"
            << EscapeField(item->audioFormat) << L"\t"
-           << EscapeField(item->audioBitrate) << L"\r\n";
+           << EscapeField(item->audioBitrate) << L"\t"
+           << EscapeField(item->originalUrl.empty() ? item->url : item->originalUrl) << L"\r\n";
         content += ss.str();
     }
 
@@ -3627,7 +3808,9 @@ void DownloadEngine::SaveDownloads() {
         WriteFile(hFile, content.c_str(), (DWORD)(content.size() * sizeof(wchar_t)), &written, NULL);
     }
 
+    FlushFileBuffers(hFile);
     CloseHandle(hFile);
+    MoveFileExW(tmpPath.c_str(), m_dataFile.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
 }
 
 void DownloadEngine::LoadDownloads() {
@@ -3737,6 +3920,8 @@ void DownloadEngine::LoadDownloads() {
             if (tokens.size() >= 19) item->audioOnly = (_wtoi(tokens[18].c_str()) != 0);
             if (tokens.size() >= 20 && !tokens[19].empty()) item->audioFormat = NormalizeAudioFormat(UnescapeField(tokens[19]));
             if (tokens.size() >= 21 && !tokens[20].empty()) item->audioBitrate = UnescapeField(tokens[20]);
+            if (tokens.size() >= 22 && !tokens[21].empty()) item->originalUrl = UnescapeField(tokens[21]);
+            else item->originalUrl = item->url;
 
             if (item->id > maxId) maxId = item->id;
             m_items.push_back(item);

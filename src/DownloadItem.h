@@ -37,11 +37,13 @@ struct ConnectionInfo {
     uint64_t endByte = 0;
     uint64_t downloadedBytes = 0;
     std::wstring status = L"Connecting...";
+    std::chrono::steady_clock::time_point lastProgressTime = std::chrono::steady_clock::now();
 };
 
 struct DownloadItem {
     int id = 0;
     std::wstring url;
+    std::wstring originalUrl = L"";    // Original link before 302 redirects (enables auto-refresh on expired CDN resume)
     std::wstring audioUrl = L"";       // DASH separate audio stream URL
     bool isDash = false;               // True if DASH adaptive stream (separate video + audio)
     std::wstring fileName;
