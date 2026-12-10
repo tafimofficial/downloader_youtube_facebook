@@ -38,7 +38,7 @@ public:
     bool IsGlobalSpeedLimitEnabled() const { return m_globalSpeedLimitEnabled; }
     uint32_t GetGlobalSpeedLimitKBps() const { return m_globalSpeedLimitKBps; }
 
-    void SetDefaultNumConnections(int num) { m_defaultNumConnections = (num >= 1 && num <= 32) ? num : 16; }
+    void SetDefaultNumConnections(int num) { m_defaultNumConnections = (num >= 1 && num <= 32) ? num : 24; }
     int GetDefaultNumConnections() const { return m_defaultNumConnections; }
 
     void SaveDownloads();
@@ -58,7 +58,7 @@ private:
 
     bool m_globalSpeedLimitEnabled = false;
     uint32_t m_globalSpeedLimitKBps = 500;
-    int m_defaultNumConnections = 16;
+    int m_defaultNumConnections = 24;
 
     std::shared_ptr<DownloadTask> FindTask(int id);
 };

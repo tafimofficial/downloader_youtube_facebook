@@ -89,6 +89,22 @@ inline std::wstring FormatSpeed(double bytesPerSec) {
     return buf;
 }
 
+inline std::wstring FormatSpeedWithMbps(double bytesPerSec) {
+    if (bytesPerSec <= 0.0 || !std::isfinite(bytesPerSec) || bytesPerSec > 100.0 * 1024.0 * 1024.0 * 1024.0) {
+        return L"0 B/sec (0.0 Mbps)";
+    }
+    double mbps = (bytesPerSec * 8.0) / 1000000.0;
+    wchar_t buf[96];
+    if (bytesPerSec >= 1024.0 * 1024.0) {
+        swprintf_s(buf, L"%.2f MB/sec (%.1f Mbps)", bytesPerSec / (1024.0 * 1024.0), mbps);
+    } else if (bytesPerSec >= 1024.0) {
+        swprintf_s(buf, L"%.2f KB/sec (%.2f Mbps)", bytesPerSec / 1024.0, mbps);
+    } else {
+        swprintf_s(buf, L"%.0f B/sec (0.00 Mbps)", bytesPerSec);
+    }
+    return buf;
+}
+
 inline std::wstring FormatTimeLeft(double seconds) {
     if (seconds <= 0.0 || !std::isfinite(seconds) || seconds > 86400 * 30) return L"--";
     int s = (int)seconds;

@@ -70,7 +70,7 @@ struct DownloadItem {
     std::wstring dateAdded;
     std::wstring lastTryDate;
     
-    int numConnections = 16;
+    int numConnections = 24;
     std::vector<ConnectionInfo> connections;
     mutable std::mutex connMutex;
 

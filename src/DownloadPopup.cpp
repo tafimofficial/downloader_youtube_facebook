@@ -382,7 +382,7 @@ void DownloadPopup::UpdateData() {
     SetTextIfChanged(m_hDownloadedVal, dlStr);
 
     // 6. Transfer Rate
-    SetTextIfChanged(m_hSpeedVal, FormatSpeed(m_item->speedBytesPerSec));
+    SetTextIfChanged(m_hSpeedVal, FormatSpeedWithMbps(m_item->speedBytesPerSec));
 
     // 7. Time Left
     SetTextIfChanged(m_hTimeLeftVal, FormatTimeLeft(m_item->timeLeftSec));

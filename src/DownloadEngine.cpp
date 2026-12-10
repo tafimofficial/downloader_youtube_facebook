@@ -25,11 +25,13 @@ static void ConfigureWinHttpSession(HINTERNET hSession, DWORD redirectPolicy, DW
     WinHttpSetTimeouts(hSession, 10000, 15000, 30000, 30000);
 }
 
-static void ConfigureWinHttpRequest(HINTERNET hRequest, DWORD secFlags, DWORD redirectPolicy) {
+static void ConfigureWinHttpRequest(HINTERNET hRequest, DWORD secFlags, DWORD redirectPolicy, bool allowHttp2 = false) {
     if (!hRequest) return;
-    DWORD http2Flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
-    WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2Flag, sizeof(http2Flag));
-    DWORD readBufSize = 512 * 1024; // 512 KB kernel buffer keeps TCP window open without bursty read stalls
+    if (allowHttp2) {
+        DWORD http2Flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
+        WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2Flag, sizeof(http2Flag));
+    }
+    DWORD readBufSize = 1024 * 1024; // 1 MB WinHTTP socket buffer keeps TCP receive window open at full line rate
     WinHttpSetOption(hRequest, WINHTTP_OPTION_READ_BUFFER_SIZE, &readBufSize, sizeof(readBufSize));
     WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
     WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
@@ -984,7 +986,7 @@ private:
         if (!m_item || !pool.segments || !pool.segMutex) return;
 
         HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_WRITE,
-            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED, NULL);
         if (hFile == INVALID_HANDLE_VALUE) {
             std::lock_guard<std::mutex> lock(*pool.segMutex);
             if (initialSegIndex < (int)pool.segments->size()) {
@@ -995,9 +997,22 @@ private:
         DWORD dwRet = 0;
         DeviceIoControl(hFile, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &dwRet, NULL);
 
+        HANDLE hWriteEv = CreateEventW(NULL, TRUE, TRUE, NULL);
+        OVERLAPPED writeOv = {};
+        writeOv.hEvent = hWriteEv;
+        bool writePending = false;
+        auto waitPendingWrite = [&]() {
+            if (writePending) {
+                DWORD dummy = 0;
+                GetOverlappedResult(hFile, &writeOv, &dummy, TRUE);
+                writePending = false;
+            }
+        };
+
         std::wstring actualUA = !m_item->userAgent.empty() ? m_item->userAgent
             : L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
         bool triedUAFallback = false;
+        bool useHttp2 = IsGoogleVideoUrl(m_item->url);
         DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
         DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
                          SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
@@ -1009,6 +1024,13 @@ private:
         auto closeConn = [&]() {
             if (hConnect) { WinHttpCloseHandle(hConnect); hConnect = NULL; }
             if (hSession) { WinHttpCloseHandle(hSession); hSession = NULL; }
+        };
+        auto cleanupAll = [&]() {
+            waitPendingWrite();
+            closeConn();
+            FlushFileBuffers(hFile);
+            CloseHandle(hFile);
+            if (hWriteEv) CloseHandle(hWriteEv);
         };
         auto ensureConn = [&]() -> bool {
             if (hSession && hConnect) return true;
@@ -1026,7 +1048,8 @@ private:
             return true;
         };
 
-        std::vector<char> buffer(256 * 1024); // 256 KB per-worker reads prevent burst spikes & keep speed smooth
+        std::vector<char> bufs[2] = { std::vector<char>(256 * 1024), std::vector<char>(256 * 1024) };
+        int curBuf = 0;
         int segIdx = initialSegIndex;
         const int maxRetries = 10;
 
@@ -1088,7 +1111,7 @@ private:
                     break;
                 }
 
-                ConfigureWinHttpRequest(hRequest, secFlags, redirectPolicy);
+                ConfigureWinHttpRequest(hRequest, secFlags, redirectPolicy, useHttp2);
 
                 std::wstring browserHdrs = BuildRequestHeaders(actualUA, m_item->url);
                 if (segEnd >= currentStart) {
@@ -1132,8 +1155,7 @@ private:
                     std::lock_guard<std::mutex> lock(*pool.segMutex);
                     if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Address expired";
                     WinHttpCloseHandle(hRequest);
-                    closeConn();
-                    CloseHandle(hFile);
+                    cleanupAll();
                     return;
                 }
 
@@ -1152,8 +1174,7 @@ private:
                         std::this_thread::sleep_for(std::chrono::milliseconds(1500 * attempt));
                         continue;
                     }
-                    closeConn();
-                    CloseHandle(hFile);
+                    cleanupAll();
                     return;
                 }
 
@@ -1166,8 +1187,7 @@ private:
                         std::lock_guard<std::mutex> lock(*pool.segMutex);
                         if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Address expired";
                         WinHttpCloseHandle(hRequest);
-                        closeConn();
-                        CloseHandle(hFile);
+                        cleanupAll();
                         return;
                     }
                 }
@@ -1182,8 +1202,7 @@ private:
                         std::lock_guard<std::mutex> lock(*pool.segMutex);
                         if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Range rejected";
                         WinHttpCloseHandle(hRequest);
-                        closeConn();
-                        CloseHandle(hFile);
+                        cleanupAll();
                         return;
                     }
                 }
@@ -1222,13 +1241,16 @@ private:
                         }
                     }
 
-                    if (!WinHttpReadData(hRequest, buffer.data(), (DWORD)buffer.size(), &bytesRead)) {
+                    if (!WinHttpReadData(hRequest, bufs[curBuf].data(), (DWORD)bufs[curBuf].size(), &bytesRead)) {
                         readError = true;
                         break;
                     }
                     if (bytesRead == 0) {
                         break;
                     }
+
+                    // Ensure the prior overlapped buffer finished before reusing writeOv, then write asynchronously in parallel with next socket read
+                    waitPendingWrite();
 
                     uint64_t writeOffset = 0;
                     DWORD toWrite = bytesRead;
@@ -1251,11 +1273,21 @@ private:
 
                     if (toWrite == 0) break;
 
-                    LARGE_INTEGER li;
-                    li.QuadPart = (LONGLONG)writeOffset;
-                    SetFilePointerEx(hFile, li, NULL, FILE_BEGIN);
-                    DWORD bytesWritten = 0;
-                    WriteFile(hFile, buffer.data(), toWrite, &bytesWritten, NULL);
+                    if (hWriteEv) ResetEvent(hWriteEv);
+                    writeOv.Offset = (DWORD)(writeOffset & 0xFFFFFFFFULL);
+                    writeOv.OffsetHigh = (DWORD)(writeOffset >> 32);
+                    DWORD syncWritten = 0;
+                    BOOL wrOk = WriteFile(hFile, bufs[curBuf].data(), toWrite, &syncWritten, &writeOv);
+                    if (!wrOk) {
+                        if (GetLastError() == ERROR_IO_PENDING) {
+                            writePending = true;
+                        } else {
+                            readError = true;
+                            break;
+                        }
+                    }
+                    DWORD bytesWritten = toWrite;
+                    curBuf ^= 1;
                     bytesReadInWindow += bytesWritten;
 
                     bool finishedChunkNow = false;
@@ -1288,6 +1320,7 @@ private:
                 }
 
                 WinHttpCloseHandle(hRequest);
+                waitPendingWrite();
 
                 {
                     std::lock_guard<std::mutex> lock(*pool.segMutex);
@@ -1331,9 +1364,7 @@ private:
             }
         }
 
-        closeConn();
-        FlushFileBuffers(hFile);
-        CloseHandle(hFile);
+        cleanupAll();
     }
 
     bool DownloadStreamAccelerated(const std::wstring& streamUrl, const std::wstring& tempPath,
@@ -1924,8 +1955,8 @@ private:
         std::atomic<bool> vDone(false), aDone(false);
         std::atomic<bool> vSuccess(false), aSuccess(false);
 
-        int videoConns = (m_item->numConnections > 0) ? (std::min)(16, (std::max)(4, m_item->numConnections)) : 8;
-        int audioConns = (std::min)(4, videoConns);
+        int videoConns = (m_item->numConnections > 0) ? (std::min)(24, (std::max)(8, m_item->numConnections)) : 24;
+        int audioConns = (std::min)(6, videoConns);
 
         std::thread tVideo([&]() {
             vSuccess = DownloadStreamAccelerated(m_item->url, videoTemp, m_item->totalBytes, 0, L"Video", videoConns);
@@ -2410,8 +2441,8 @@ private:
             }
         }
 
-        int ytdlpConns = (m_item->numConnections > 0) ? (std::min)(8, (std::max)(4, m_item->numConnections)) : 8;
-        std::wstring perfArgs = L" -c -N " + std::to_wstring(ytdlpConns) + L" --buffer-size 256K --retries 10 --fragment-retries 10";
+        int ytdlpConns = (m_item->numConnections > 0) ? (std::min)(12, (std::max)(8, m_item->numConnections)) : 12;
+        std::wstring perfArgs = L" -c -N " + std::to_wstring(ytdlpConns) + L" --buffer-size 512K --retries 10 --fragment-retries 10";
         if (IsYouTubeWatchUrl(videoUrl) || IsGoogleVideoUrl(videoUrl)) {
             perfArgs += L" --http-chunk-size 10M";
         }
@@ -3077,7 +3108,7 @@ private:
 
         // Determine connections count to saturate bandwidth cleanly
         int numConns = 1;
-        int userConns = m_item->numConnections > 0 ? m_item->numConnections : 16;
+        int userConns = m_item->numConnections > 0 ? m_item->numConnections : 24;
         if (!IsGoogleVideoUrl(fetchUrl) && supportsRanges && totalLength > 512 * 1024) {
             if (IsStrictlyRateLimitedCloudUrl(fetchUrl)) {
                 numConns = (std::min)(userConns, 8);
@@ -3259,7 +3290,7 @@ private:
                     }
                 }
                 if (spawnedAny && !m_isPaused && !m_isCanceled) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 }
                 m_workerThreads[i] = std::thread(&DownloadTask::WorkerThread, this, i, finalHost, finalPort, finalPath, finalFlags, fullFilePath);
                 spawnedAny = true;
@@ -3414,7 +3445,7 @@ private:
 
     void WorkerThread(int connIndex, const std::wstring host, INTERNET_PORT port, const std::wstring path, DWORD flags, const std::wstring filePath) {
         if (!m_item) return;
-        int initWorkers = (m_item->numConnections > 0) ? m_item->numConnections : 16;
+        int initWorkers = (m_item->numConnections > 0) ? m_item->numConnections : 24;
         SegmentPoolConfig pool;
         pool.segments = &m_item->connections;
         pool.segMutex = &m_item->connMutex;
