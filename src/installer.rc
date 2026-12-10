@@ -13,6 +13,17 @@
 #define IDR_EXT_ICON128      212
 #define IDR_EXT_YT_BRIDGE    213
 #define IDR_EXT_FB_BRIDGE    214
+#define IDR_FF_MANIFEST      215
+#define IDR_FF_BG            216
+#define IDR_FF_CONTENT       217
+#define IDR_FF_CSS           218
+#define IDR_FF_POPUP_HTML    219
+#define IDR_FF_POPUP_JS      220
+#define IDR_FF_YT_BRIDGE     221
+#define IDR_FF_FB_BRIDGE     222
+#define IDR_FF_ICON16        223
+#define IDR_FF_ICON48        224
+#define IDR_FF_ICON128       225
 
 IDI_APP_ICON ICON "res\\app.ico"
 
@@ -30,5 +41,16 @@ IDI_APP_ICON ICON "res\\app.ico"
 212 RCDATA "extension\\icons\\icon128.png"
 213 RCDATA "extension\\yt_bridge.js"
 214 RCDATA "extension\\fb_bridge.js"
+215 RCDATA "extension_firefox\\manifest.json"
+216 RCDATA "extension_firefox\\background.js"
+217 RCDATA "extension_firefox\\content.js"
+218 RCDATA "extension_firefox\\content.css"
+219 RCDATA "extension_firefox\\popup.html"
+220 RCDATA "extension_firefox\\popup.js"
+221 RCDATA "extension_firefox\\yt_bridge.js"
+222 RCDATA "extension_firefox\\fb_bridge.js"
+223 RCDATA "extension_firefox\\icons\\icon16.png"
+224 RCDATA "extension_firefox\\icons\\icon48.png"
+225 RCDATA "extension_firefox\\icons\\icon128.png"
 
 1 24 "src\\manifest.xml"

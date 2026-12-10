@@ -25,7 +25,9 @@ static void KillTafimProcesses() {
         pe.dwSize = sizeof(pe);
         if (Process32FirstW(hSnap, &pe)) {
             do {
-                if (_wcsicmp(pe.szExeFile, L"Tafim.exe") == 0 || _wcsicmp(pe.szExeFile, L"IDMan.exe") == 0) {
+                if (_wcsicmp(pe.szExeFile, L"Tafim.exe") == 0 ||
+                    _wcsicmp(pe.szExeFile, L"IDMan.exe") == 0 ||
+                    _wcsicmp(pe.szExeFile, L"TafimHost.exe") == 0) {
                     HANDLE hProc = OpenProcess(PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
                     if (hProc) {
                         TerminateProcess(hProc, 0);
@@ -80,8 +82,21 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE hPrevInstance, PWSTR pCmdLine
         RegCloseKey(hRunKey);
     }
 
-    // 3. Remove Registry Uninstall Key
+    // 3. Remove Registry Uninstall, Settings & Native Messaging Keys
     RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Tafim");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Tafim");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Google\\Chrome\\NativeMessagingHosts\\com.tafim.downloader");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Edge\\NativeMessagingHosts\\com.tafim.downloader");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\BraveSoftware\\Brave-Browser\\NativeMessagingHosts\\com.tafim.downloader");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Chromium\\NativeMessagingHosts\\com.tafim.downloader");
+    RegDeleteKeyW(HKEY_CURRENT_USER, L"Software\\Mozilla\\NativeMessagingHosts\\com.tafim.downloader");
+
+    // Remove saved app state (%APPDATA%\TafimIDM) so reinstalls start completely clean
+    wchar_t appDataPath[MAX_PATH];
+    if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appDataPath))) {
+        PathCombineW(appDataPath, appDataPath, L"TafimIDM");
+        DeleteDirectoryRecursive(appDataPath);
+    }
 
     // 4. Remove Desktop Shortcut
     wchar_t desktopPath[MAX_PATH];

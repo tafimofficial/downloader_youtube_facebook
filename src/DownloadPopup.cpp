@@ -44,7 +44,7 @@ DownloadPopup::DownloadPopup(HINSTANCE hInstance, HWND hParent, std::shared_ptr<
     int y = (scrH - POPUP_HEIGHT_EXPANDED) / 2 + (item ? (item->id * 20 % 100) : 0);
 
     m_hWnd = CreateWindowExW(
-        WS_EX_APPWINDOW | WS_EX_TOPMOST,
+        WS_EX_APPWINDOW,
         WC_DOWNLOADPOPUP,
         L"0% Tafim Internet Download Manager",
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
@@ -79,7 +79,7 @@ void DownloadPopup::Show() {
         ShowWindow(m_hWnd, SW_SHOWNORMAL);
         UpdateWindow(m_hWnd);
 
-        // Bring popup window directly to the front of Chrome / any active browser
+        // Bring popup window to the front when download starts, then drop topmost so it behaves normally afterward
         HWND hFore = GetForegroundWindow();
         DWORD foreThread = hFore ? GetWindowThreadProcessId(hFore, NULL) : 0;
         DWORD appThread = GetCurrentThreadId();
@@ -88,11 +88,13 @@ void DownloadPopup::Show() {
             SetWindowPos(m_hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             SetForegroundWindow(m_hWnd);
             BringWindowToTop(m_hWnd);
+            SetWindowPos(m_hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             AttachThreadInput(foreThread, appThread, FALSE);
         } else {
             SetWindowPos(m_hWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
             SetForegroundWindow(m_hWnd);
             BringWindowToTop(m_hWnd);
+            SetWindowPos(m_hWnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
         UpdateData();
     }

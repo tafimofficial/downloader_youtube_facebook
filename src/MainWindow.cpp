@@ -297,12 +297,18 @@ MainWindow::MainWindow(HINSTANCE hInstance, const std::wstring& cmdLine)
     }
 
     if (m_defaultDownloadDir.empty()) {
-        wchar_t downFolder[MAX_PATH];
-        if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROFILE, NULL, 0, downFolder))) {
-            PathCombineW(downFolder, downFolder, L"Downloads");
-            m_defaultDownloadDir = downFolder;
+        PWSTR knownDown = NULL;
+        if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Downloads, 0, NULL, &knownDown)) && knownDown) {
+            m_defaultDownloadDir = knownDown;
+            CoTaskMemFree(knownDown);
         } else {
-            m_defaultDownloadDir = L"C:\\Downloads";
+            wchar_t downFolder[MAX_PATH];
+            if (SUCCEEDED(SHGetFolderPathW(NULL, CSIDL_PROFILE, NULL, 0, downFolder))) {
+                PathCombineW(downFolder, downFolder, L"Downloads");
+                m_defaultDownloadDir = downFolder;
+            } else {
+                m_defaultDownloadDir = L"C:\\Downloads";
+            }
         }
     }
 

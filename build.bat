@@ -63,6 +63,8 @@ cl.exe /O2 /Oi /GL /MT /EHsc /utf-8 /std:c++17 /W3 /DUNICODE /D_UNICODE /I src ^
 if errorlevel 1 goto error
 
 set "INSTALL_DIR=%LOCALAPPDATA%\Programs\Tafim"
+set "FF_JSON=%INSTALL_DIR%\extension_firefox\com.tafim.downloader.firefox.json"
+set "ESCAPED_HOST=%INSTALL_DIR:\=\\%\\TafimHost.exe"
 if exist "%INSTALL_DIR%" (
     echo Stopping running instances for deployment...
     taskkill /F /IM Tafim.exe /IM IDMan.exe /IM TafimHost.exe >nul 2>&1
@@ -74,6 +76,18 @@ if exist "%INSTALL_DIR%" (
     copy /Y build\TafimHost.exe "%INSTALL_DIR%\TafimHost.exe" >nul
     if not exist "%INSTALL_DIR%\extension" mkdir "%INSTALL_DIR%\extension"
     xcopy /E /Y /I extension "%INSTALL_DIR%\extension" >nul
+    if not exist "%INSTALL_DIR%\extension_firefox" mkdir "%INSTALL_DIR%\extension_firefox"
+    xcopy /E /Y /I extension_firefox "%INSTALL_DIR%\extension_firefox" >nul
+    (
+    echo {
+    echo   "name": "com.tafim.downloader",
+    echo   "description": "Tafim Internet Download Manager Host for Firefox",
+    echo   "path": "%ESCAPED_HOST%",
+    echo   "type": "stdio",
+    echo   "allowed_extensions": [ "tafim-idm@tafim.dev" ]
+    echo }
+    ) > "%FF_JSON%"
+    reg add "HKCU\Software\Mozilla\NativeMessagingHosts\com.tafim.downloader" /ve /t REG_SZ /d "%FF_JSON%" /f >nul
     echo Deployment completed!
     start "" "%INSTALL_DIR%\Tafim.exe" /background
 )

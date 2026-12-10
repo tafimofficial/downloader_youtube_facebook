@@ -1,0 +1,56 @@
+{
+  "manifest_version": 2,
+  "name": "Tafim Integration Module",
+  "version": "2.0.0",
+  "description": "Download panel for video and audio streams with automatic file capture for Tafim Internet Download Manager.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "tafim-idm@tafim.dev",
+      "strict_min_version": "109.0"
+    }
+  },
+  "permissions": [
+    "downloads",
+    "storage",
+    "activeTab",
+    "tabs",
+    "contextMenus",
+    "nativeMessaging",
+    "notifications",
+    "webRequest",
+    "cookies",
+    "<all_urls>",
+    "http://127.0.0.1/*",
+    "http://localhost/*"
+  ],
+  "background": {
+    "scripts": ["background.js"],
+    "persistent": true
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "web_accessible_resources": [
+    "yt_bridge.js",
+    "fb_bridge.js"
+  ],
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "browser_action": {
+    "default_popup": "popup.html",
+    "default_title": "Tafim Download Manager",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png"
+    }
+  }
+}
