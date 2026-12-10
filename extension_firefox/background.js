@@ -271,6 +271,9 @@ function shouldInterceptDownload(rawUrl, filename, mime) {
   const isCloudDownload = rawUrl.includes('drive.google.com') ||
     rawUrl.includes('drive.usercontent.google.com') ||
     rawUrl.includes('docs.google.com') ||
+    rawUrl.includes('video-downloads.googleusercontent.com') ||
+    rawUrl.includes('takeout.google.com') ||
+    rawUrl.includes('takeout-download.usercontent.google.com') ||
     rawUrl.includes('dropbox.com') ||
     rawUrl.includes('mediafire.com') ||
     rawUrl.includes('oaiusercontent.com');
@@ -833,12 +836,28 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.action === 'triggerDownload') {
     (async () => {
-      let cookies = msg.cookies || '';
-      if (!cookies && msg.url) {
+      let browserCookies = '';
+      if (msg.url) {
         try {
-          cookies = await getCookiesForUrl(msg.url);
+          browserCookies = await getCookiesForUrl(msg.url);
         } catch (_) {}
       }
+      const cookieMap = new Map();
+      const addCookies = (raw) => {
+        if (!raw) return;
+        for (const pair of raw.split(';')) {
+          const idx = pair.indexOf('=');
+          if (idx > 0) {
+            const k = pair.slice(0, idx).trim();
+            const v = pair.slice(idx + 1).trim();
+            if (k) cookieMap.set(k, v);
+          }
+        }
+      };
+      addCookies(msg.cookies || '');
+      addCookies(browserCookies);
+      const cookies = Array.from(cookieMap.entries()).map(([k, v]) => `${k}=${v}`).join('; ');
+
       const ok = await sendDownloadToTafim(
         msg.url, msg.filename, msg.pageUrl || (sender.tab && sender.tab.url) || '',
         msg.userAgent || navigator.userAgent, cookies,

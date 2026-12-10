@@ -81,7 +81,6 @@
     if (!href.startsWith('http://') && !href.startsWith('https://')) return;
 
     const hrefLower = href.toLowerCase();
-    const hasDownloadAttr = target.hasAttribute('download');
 
     const matchesExt = DOWNLOADABLE_EXTS.some(ext =>
       hrefLower.endsWith(ext) ||
@@ -89,7 +88,10 @@
       hrefLower.includes(ext + '&')
     );
 
-    if (matchesExt || hasDownloadAttr) {
+    // Only intercept direct file-extension links on DOM click; let browser follow
+    // <a download> redirect/token gates (/go/..., Drive/CDN wrappers) so
+    // background.js captures the final resolved CDN URL with full cookies.
+    if (matchesExt) {
       e.preventDefault();
       e.stopPropagation();
 

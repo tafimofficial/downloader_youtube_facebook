@@ -749,6 +749,66 @@ static bool TryResolveGoogleDriveConfirmUrl(HINTERNET hRequest, const std::wstri
     return false;
 }
 
+static bool IsExpectedWebResponseFilename(const std::wstring& fileName, bool isJson) {
+    std::wstring fn = ToLowerAsciiW(fileName);
+    auto endsWith = [&](const wchar_t* suf) -> bool {
+        size_t slen = wcslen(suf);
+        return fn.size() >= slen && fn.compare(fn.size() - slen, slen, suf) == 0;
+    };
+    if (isJson) return endsWith(L".json");
+    return endsWith(L".html") || endsWith(L".htm") || endsWith(L".xhtml") || endsWith(L".svg");
+}
+
+static bool TryResolveHtmlMetaRefreshUrl(HINTERNET hRequest, const std::wstring& currentUrl, std::wstring& outNextUrl) {
+    outNextUrl.clear();
+    std::string htmlStr;
+    htmlStr.reserve(16384);
+    char chunk[8192];
+    DWORD bytesRead = 0;
+    while (htmlStr.size() < 65536 && WinHttpReadData(hRequest, chunk, sizeof(chunk), &bytesRead) && bytesRead > 0) {
+        htmlStr.append(chunk, bytesRead);
+    }
+    if (htmlStr.empty()) return false;
+
+    std::string htmlLower = ToLowerAsciiA(htmlStr);
+    size_t metaPos = 0;
+    while ((metaPos = htmlLower.find("<meta", metaPos)) != std::string::npos) {
+        size_t tagEnd = htmlLower.find('>', metaPos);
+        if (tagEnd == std::string::npos) break;
+        std::string tagOrig = htmlStr.substr(metaPos, tagEnd - metaPos + 1);
+        std::string tagLow = htmlLower.substr(metaPos, tagEnd - metaPos + 1);
+        std::string httpEquiv = ToLowerAsciiA(ExtractHtmlAttrA(tagOrig, tagLow, "http-equiv"));
+        if (httpEquiv == "refresh") {
+            std::string content = ExtractHtmlAttrA(tagOrig, tagLow, "content");
+            std::string contentLow = ToLowerAsciiA(content);
+            size_t urlPos = contentLow.find("url=");
+            if (urlPos != std::string::npos) {
+                std::string rawTarget = content.substr(urlPos + 4);
+                while (!rawTarget.empty() && (rawTarget.front() == ' ' || rawTarget.front() == '\'' || rawTarget.front() == '"')) rawTarget.erase(0, 1);
+                while (!rawTarget.empty() && (rawTarget.back() == ' ' || rawTarget.back() == '\'' || rawTarget.back() == '"')) rawTarget.pop_back();
+                if (!rawTarget.empty()) {
+                    int wlen = MultiByteToWideChar(CP_UTF8, 0, rawTarget.c_str(), -1, NULL, 0);
+                    if (wlen > 1) {
+                        std::wstring wTarget(wlen - 1, 0);
+                        MultiByteToWideChar(CP_UTF8, 0, rawTarget.c_str(), -1, &wTarget[0], wlen);
+                        std::vector<wchar_t> combBuf(16384, 0);
+                        DWORD combLen = (DWORD)combBuf.size();
+                        std::wstring resolved = SUCCEEDED(UrlCombineW(currentUrl.c_str(), wTarget.c_str(), combBuf.data(), &combLen, 0))
+                            ? std::wstring(combBuf.data()) : wTarget;
+                        if (!resolved.empty() && resolved != currentUrl &&
+                            (resolved.find(L"http://") == 0 || resolved.find(L"https://") == 0)) {
+                            outNextUrl = resolved;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        metaPos = tagEnd + 1;
+    }
+    return false;
+}
+
 static std::wstring NormalizeGoogleDriveUrl(const std::wstring& inUrl) {
     std::wstring u = inUrl;
     size_t fileD = u.find(L"/file/d/");
@@ -2099,10 +2159,7 @@ private:
                         WinHttpCloseHandle(hConnect);
                         continue;
                     }
-                    std::wstring fnLow = ToLowerAsciiW(m_item->fileName);
-                    bool expectsHtml = (fnLow.size() >= 5 && fnLow.compare(fnLow.size() - 5, 5, L".html") == 0) ||
-                                       (fnLow.size() >= 4 && fnLow.compare(fnLow.size() - 4, 4, L".htm") == 0);
-                    if (!expectsHtml) {
+                    if (!IsExpectedWebResponseFilename(m_item->fileName, false)) {
                         WinHttpCloseHandle(hRequest);
                         WinHttpCloseHandle(hConnect);
                         WinHttpCloseHandle(hSession);
@@ -2114,15 +2171,27 @@ private:
                         }
                         return false;
                     }
-                } else if (!IsGoogleDriveUrl(fetchUrl) &&
-                           (ct.find(L"text/html") != std::wstring::npos || ct.find(L"application/json") != std::wstring::npos)) {
-                    WinHttpCloseHandle(hRequest);
-                    WinHttpCloseHandle(hConnect);
-                    WinHttpCloseHandle(hSession);
-                    if (connIndex < (int)m_item->connections.size()) {
-                        m_item->connections[connIndex].status = L"Invalid media response";
+                } else if (!IsGoogleDriveUrl(fetchUrl)) {
+                    bool isHtml = (ct.find(L"text/html") != std::wstring::npos);
+                    bool isJson = (ct.find(L"application/json") != std::wstring::npos);
+                    if (isHtml) {
+                        std::wstring metaUrl;
+                        if (TryResolveHtmlMetaRefreshUrl(hRequest, fetchUrl, metaUrl)) {
+                            fetchUrl = metaUrl;
+                            WinHttpCloseHandle(hRequest);
+                            WinHttpCloseHandle(hConnect);
+                            continue;
+                        }
                     }
-                    return false;
+                    if ((isHtml || isJson) && !IsExpectedWebResponseFilename(m_item->fileName, isJson)) {
+                        WinHttpCloseHandle(hRequest);
+                        WinHttpCloseHandle(hConnect);
+                        WinHttpCloseHandle(hSession);
+                        if (connIndex < (int)m_item->connections.size()) {
+                            m_item->connections[connIndex].status = L"Invalid media response";
+                        }
+                        return false;
+                    }
                 }
             }
 
@@ -3351,7 +3420,9 @@ private:
             if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX, ctHeader, &ctSize, WINHTTP_NO_HEADER_INDEX)) {
                 std::wstring ct = ctHeader;
                 std::transform(ct.begin(), ct.end(), ct.begin(), ::towlower);
-                if (ct.find(L"text/html") != std::wstring::npos) {
+                bool isHtml = (ct.find(L"text/html") != std::wstring::npos);
+                bool isJson = (ct.find(L"application/json") != std::wstring::npos);
+                if (isHtml) {
                     if (IsGoogleDriveUrl(fetchUrl)) {
                         std::wstring nextConfirmUrl;
                         if (TryResolveGoogleDriveConfirmUrl(hRequest, fetchUrl, nextConfirmUrl)) {
@@ -3360,30 +3431,37 @@ private:
                             WinHttpCloseHandle(hConnect);
                             continue;
                         }
-                        std::wstring fnLow = ToLowerAsciiW(m_item->fileName);
-                        bool expectsHtml = (fnLow.size() >= 5 && fnLow.compare(fnLow.size() - 5, 5, L".html") == 0) ||
-                                           (fnLow.size() >= 4 && fnLow.compare(fnLow.size() - 4, 4, L".htm") == 0);
-                        if (!expectsHtml) {
+                        if (!IsExpectedWebResponseFilename(m_item->fileName, false)) {
                             m_item->description = L"Google Drive quota exceeded, login required, or access denied";
                             WinHttpCloseHandle(hRequest);
                             WinHttpCloseHandle(hConnect);
                             break;
                         }
-                    } else if (m_item->totalBytes > 5 * 1024 * 1024 ||
-                               fetchUrl.find(L"accounts.google.com") != std::wstring::npos ||
-                               fetchUrl.find(L"/signin/") != std::wstring::npos ||
-                               (m_item->fileName.find(L".zip") != std::wstring::npos ||
-                                m_item->fileName.find(L".rar") != std::wstring::npos ||
-                                m_item->fileName.find(L".iso") != std::wstring::npos ||
-                                m_item->fileName.find(L".bin") != std::wstring::npos ||
-                                m_item->fileName.find(L".exe") != std::wstring::npos ||
-                                m_item->fileName.find(L".mp4") != std::wstring::npos ||
-                                m_item->fileName.find(L".mkv") != std::wstring::npos)) {
-                        m_item->description = L"Address expired. Right-click -> Refresh Download Address";
-                        WinHttpCloseHandle(hRequest);
-                        WinHttpCloseHandle(hConnect);
-                        break;
+                    } else {
+                        std::wstring metaUrl;
+                        if (TryResolveHtmlMetaRefreshUrl(hRequest, fetchUrl, metaUrl)) {
+                            fetchUrl = metaUrl;
+                            WinHttpCloseHandle(hRequest);
+                            WinHttpCloseHandle(hConnect);
+                            continue;
+                        }
+                        if (!IsExpectedWebResponseFilename(m_item->fileName, false)) {
+                            bool expiredHint = m_item->totalBytes > 5 * 1024 * 1024 ||
+                                               fetchUrl.find(L"accounts.google.com") != std::wstring::npos ||
+                                               fetchUrl.find(L"/signin/") != std::wstring::npos;
+                            m_item->description = expiredHint
+                                ? L"Address expired. Right-click -> Refresh Download Address"
+                                : L"Server returned web page instead of file (try starting from browser)";
+                            WinHttpCloseHandle(hRequest);
+                            WinHttpCloseHandle(hConnect);
+                            break;
+                        }
                     }
+                } else if (isJson && !IsExpectedWebResponseFilename(m_item->fileName, true)) {
+                    m_item->description = L"Server returned JSON error instead of file (try starting from browser)";
+                    WinHttpCloseHandle(hRequest);
+                    WinHttpCloseHandle(hConnect);
+                    break;
                 }
             }
 
@@ -3422,7 +3500,9 @@ private:
         WinHttpCloseHandle(hSession);
 
         if (m_item->description.find(L"expired") != std::wstring::npos ||
-            m_item->description.find(L"Google Drive") != std::wstring::npos) {
+            m_item->description.find(L"Google Drive") != std::wstring::npos ||
+            m_item->description.find(L"web page instead") != std::wstring::npos ||
+            m_item->description.find(L"JSON error") != std::wstring::npos) {
             m_item->status = DownloadStatus::Error;
             m_item->speedBytesPerSec = 0;
             m_item->timeLeftSec = 0;
