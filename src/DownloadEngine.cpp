@@ -16,6 +16,25 @@ static void SetWinHttpTlsCompat(HINTERNET hSession) {
     }
 }
 
+static void ConfigureWinHttpSession(HINTERNET hSession, DWORD redirectPolicy, DWORD maxConnsPerServer = 64) {
+    if (!hSession) return;
+    WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+    WinHttpSetOption(hSession, WINHTTP_OPTION_MAX_CONNS_PER_SERVER, &maxConnsPerServer, sizeof(maxConnsPerServer));
+    WinHttpSetOption(hSession, WINHTTP_OPTION_MAX_CONNS_PER_1_0_SERVER, &maxConnsPerServer, sizeof(maxConnsPerServer));
+    SetWinHttpTlsCompat(hSession);
+    WinHttpSetTimeouts(hSession, 10000, 15000, 30000, 30000);
+}
+
+static void ConfigureWinHttpRequest(HINTERNET hRequest, DWORD secFlags, DWORD redirectPolicy) {
+    if (!hRequest) return;
+    DWORD http2Flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2Flag, sizeof(http2Flag));
+    DWORD readBufSize = 1024 * 1024; // 1 MB WinHTTP read buffer to maximize high-bandwidth throughput
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_READ_BUFFER_SIZE, &readBufSize, sizeof(readBufSize));
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
+    WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+}
+
 static bool DownloadComponentFile(const std::wstring& url, const std::wstring& destPath) {
     HINTERNET hSession = WinHttpOpen(L"TafimIDM/2.0",
         WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -351,17 +370,23 @@ static bool IsGoogleDriveUrl(const std::wstring& url) {
            u.find(L"docs.google.com") != std::wstring::npos;
 }
 
-static bool IsCloudOrProtectedUrl(const std::wstring& url) {
+static bool IsStrictlyRateLimitedCloudUrl(const std::wstring& url) {
     std::wstring u = url;
     std::transform(u.begin(), u.end(), u.begin(), ::towlower);
     return IsGoogleDriveUrl(url) ||
            u.find(L"takeout.google.com") != std::wstring::npos ||
            u.find(L"takeout-download.usercontent.google.com") != std::wstring::npos ||
+           u.find(L"oaiusercontent.com") != std::wstring::npos ||
+           u.find(L"chatgpt.com") != std::wstring::npos;
+}
+
+static bool IsCloudOrProtectedUrl(const std::wstring& url) {
+    std::wstring u = url;
+    std::transform(u.begin(), u.end(), u.begin(), ::towlower);
+    return IsStrictlyRateLimitedCloudUrl(url) ||
            u.find(L"video-downloads.googleusercontent.com") != std::wstring::npos ||
            u.find(L"googleusercontent.com") != std::wstring::npos ||
            u.find(L"storage.googleapis.com") != std::wstring::npos ||
-           u.find(L"oaiusercontent.com") != std::wstring::npos ||
-           u.find(L"chatgpt.com") != std::wstring::npos ||
            u.find(L"dropbox.com") != std::wstring::npos ||
            u.find(L"mediafire.com") != std::wstring::npos ||
            u.find(L"1drv.ms") != std::wstring::npos ||
@@ -799,6 +824,628 @@ private:
     std::thread m_mainThread;
     std::vector<std::thread> m_workerThreads;
 
+    struct SegmentPoolConfig {
+        std::vector<ConnectionInfo>* segments = nullptr;
+        std::mutex* segMutex = nullptr;
+        std::atomic<uint64_t>* aggBytes = nullptr;
+        int maxAllowedSegments = 48;
+        int dashTargetSlot = -1; // 0 = video, 1 = audio, -1 = main download
+        bool enforceSpeedLimit = true;
+    };
+
+    std::wstring BuildRequestHeaders(const std::wstring& ua, const std::wstring& url) const {
+        std::wstring hdrs = L"User-Agent: " + ua + L"\r\n"
+            L"Accept: */*\r\n"
+            L"Accept-Language: en-US,en;q=0.9\r\n";
+        if (!m_item->referer.empty()) {
+            hdrs += L"Referer: " + m_item->referer + L"\r\n";
+        } else if (IsGoogleVideoUrl(url)) {
+            hdrs += L"Referer: https://www.youtube.com/\r\n";
+        }
+        if (IsGoogleVideoUrl(url)) {
+            hdrs += L"Origin: https://www.youtube.com\r\n"
+                    L"Sec-Fetch-Dest: video\r\n"
+                    L"Sec-Fetch-Mode: cors\r\n"
+                    L"Sec-Fetch-Site: cross-site\r\n";
+        }
+        if (!m_item->cookies.empty()) {
+            hdrs += L"Cookie: " + m_item->cookies + L"\r\n";
+        }
+        return hdrs;
+    }
+
+    int TryStealChunk(SegmentPoolConfig& pool) {
+        if (!pool.segments || !pool.segMutex) return -1;
+        std::lock_guard<std::mutex> lock(*pool.segMutex);
+        auto& segs = *pool.segments;
+        if ((int)segs.size() >= pool.maxAllowedSegments) return -1;
+
+        int bestIdx = -1;
+        uint64_t maxRemaining = 0;
+        for (int i = 0; i < (int)segs.size(); i++) {
+            const auto& c = segs[i];
+            if (c.endByte < c.startByte) continue;
+            uint64_t curPos = c.startByte + c.downloadedBytes;
+            if (curPos > c.endByte) continue;
+            uint64_t rem = (c.endByte + 1) - curPos;
+            if (rem >= 512 * 1024 && rem > maxRemaining &&
+                (c.status == L"Receiving data..." || c.status == L"Connecting..." || c.status == L"Send GET...")) {
+                maxRemaining = rem;
+                bestIdx = i;
+            }
+        }
+        if (bestIdx < 0) return -1;
+
+        ConnectionInfo& slow = segs[bestIdx];
+        uint64_t curPos = slow.startByte + slow.downloadedBytes;
+        uint64_t oldEnd = slow.endByte;
+        uint64_t rem = (oldEnd + 1) - curPos;
+        uint64_t half = (rem / 2) & ~((uint64_t)65535);
+        if (half < 256 * 1024) half = rem / 2;
+        uint64_t mid = curPos + half - 1;
+        if (mid <= curPos || mid >= oldEnd) return -1;
+
+        slow.endByte = mid;
+
+        ConnectionInfo stolen;
+        stolen.id = (int)segs.size() + 1;
+        stolen.startByte = mid + 1;
+        stolen.endByte = oldEnd;
+        stolen.downloadedBytes = 0;
+        stolen.status = L"Connecting...";
+        segs.push_back(stolen);
+        return (int)segs.size() - 1;
+    }
+
+    void RunSegmentedWorker(int initialSegIndex, const std::wstring host, INTERNET_PORT port, const std::wstring path,
+                            DWORD flags, const std::wstring filePath, SegmentPoolConfig pool) {
+        if (!m_item || !pool.segments || !pool.segMutex) return;
+
+        HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hFile == INVALID_HANDLE_VALUE) {
+            std::lock_guard<std::mutex> lock(*pool.segMutex);
+            if (initialSegIndex < (int)pool.segments->size()) {
+                (*pool.segments)[initialSegIndex].status = L"File open failed";
+            }
+            return;
+        }
+        DWORD dwRet = 0;
+        DeviceIoControl(hFile, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &dwRet, NULL);
+
+        std::wstring actualUA = !m_item->userAgent.empty() ? m_item->userAgent
+            : L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
+        bool triedUAFallback = false;
+        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
+        DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                         SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                         SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                         SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+
+        HINTERNET hSession = NULL;
+        HINTERNET hConnect = NULL;
+        auto closeConn = [&]() {
+            if (hConnect) { WinHttpCloseHandle(hConnect); hConnect = NULL; }
+            if (hSession) { WinHttpCloseHandle(hSession); hSession = NULL; }
+        };
+        auto ensureConn = [&]() -> bool {
+            if (hSession && hConnect) return true;
+            closeConn();
+            hSession = WinHttpOpen(actualUA.c_str(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+            if (!hSession) return false;
+            ConfigureWinHttpSession(hSession, redirectPolicy);
+            hConnect = WinHttpConnect(hSession, host.c_str(), port, 0);
+            if (!hConnect) {
+                WinHttpCloseHandle(hSession);
+                hSession = NULL;
+                return false;
+            }
+            return true;
+        };
+
+        std::vector<char> buffer(1024 * 1024); // 1 MB per-worker read buffer
+        int segIdx = initialSegIndex;
+        const int maxRetries = 10;
+
+        while (segIdx >= 0 && !m_isPaused && !m_isCanceled) {
+            {
+                std::lock_guard<std::mutex> lock(*pool.segMutex);
+                if (segIdx >= (int)pool.segments->size()) break;
+                const auto& seg = (*pool.segments)[segIdx];
+                uint64_t segLen = (seg.endByte >= seg.startByte) ? (seg.endByte - seg.startByte + 1) : 0;
+                if (segLen > 0 && seg.downloadedBytes >= segLen) {
+                    (*pool.segments)[segIdx].status = L"Complete";
+                    segIdx = -1;
+                }
+            }
+            if (segIdx < 0) {
+                segIdx = TryStealChunk(pool);
+                continue;
+            }
+
+            bool chunkCompleted = false;
+            for (int attempt = 1; attempt <= maxRetries && !m_isPaused && !m_isCanceled; attempt++) {
+                uint64_t currentStart = 0;
+                uint64_t segEnd = 0;
+                {
+                    std::lock_guard<std::mutex> lock(*pool.segMutex);
+                    if (segIdx >= (int)pool.segments->size()) break;
+                    auto& seg = (*pool.segments)[segIdx];
+                    uint64_t segLen = (seg.endByte >= seg.startByte) ? (seg.endByte - seg.startByte + 1) : 0;
+                    if (segLen > 0 && seg.downloadedBytes >= segLen) {
+                        seg.status = L"Complete";
+                        chunkCompleted = true;
+                        break;
+                    }
+                    currentStart = seg.startByte + seg.downloadedBytes;
+                    segEnd = seg.endByte;
+                    seg.status = (attempt == 1) ? L"Connecting..." : (L"Reconnecting attempt " + std::to_wstring(attempt) + L"/10...");
+                }
+                if (m_callback) m_callback->OnProgress(m_item->id);
+
+                if (!ensureConn()) {
+                    if (attempt < maxRetries && !m_isPaused && !m_isCanceled) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(500 * (attempt > 3 ? 3 : attempt)));
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> lock(*pool.segMutex);
+                    if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Connect failed";
+                    break;
+                }
+
+                HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
+                if (!hRequest) {
+                    closeConn();
+                    if (attempt < maxRetries && !m_isPaused && !m_isCanceled) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(500 * (attempt > 3 ? 3 : attempt)));
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> lock(*pool.segMutex);
+                    if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Request failed";
+                    break;
+                }
+
+                ConfigureWinHttpRequest(hRequest, secFlags, redirectPolicy);
+
+                std::wstring browserHdrs = BuildRequestHeaders(actualUA, m_item->url);
+                if (segEnd >= currentStart) {
+                    wchar_t rangeHdr[128];
+                    swprintf_s(rangeHdr, L"Range: bytes=%llu-%llu\r\n", currentStart, segEnd);
+                    browserHdrs += rangeHdr;
+                }
+                WinHttpAddRequestHeaders(hRequest, browserHdrs.c_str(), (DWORD)browserHdrs.length(), WINHTTP_ADDREQ_FLAG_ADD);
+
+                {
+                    std::lock_guard<std::mutex> lock(*pool.segMutex);
+                    if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Send GET...";
+                }
+
+                if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                    !WinHttpReceiveResponse(hRequest, NULL)) {
+                    WinHttpCloseHandle(hRequest);
+                    closeConn(); // Reset potentially stale keep-alive socket before retry
+                    if (attempt < maxRetries && !m_isPaused && !m_isCanceled) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(attempt == 1 ? 200 : 1000 * (attempt > 3 ? 3 : attempt)));
+                        continue;
+                    }
+                    std::lock_guard<std::mutex> lock(*pool.segMutex);
+                    if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Request failed";
+                    break;
+                }
+
+                DWORD statusCode = 0;
+                DWORD scSize = sizeof(statusCode);
+                WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
+
+                if ((statusCode == 403 || statusCode == 406) && !triedUAFallback) {
+                    triedUAFallback = true;
+                    actualUA = L"curl/8.4.0";
+                    WinHttpCloseHandle(hRequest);
+                    closeConn();
+                    continue;
+                }
+
+                if (statusCode == 401 || statusCode == 403) {
+                    std::lock_guard<std::mutex> lock(*pool.segMutex);
+                    if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Address expired";
+                    WinHttpCloseHandle(hRequest);
+                    closeConn();
+                    CloseHandle(hFile);
+                    return;
+                }
+
+                if (statusCode != 200 && statusCode != 206) {
+                    WinHttpCloseHandle(hRequest);
+                    closeConn();
+                    {
+                        std::lock_guard<std::mutex> lock(*pool.segMutex);
+                        if (segIdx < (int)pool.segments->size()) {
+                            wchar_t stBuf[64];
+                            swprintf_s(stBuf, L"HTTP %u", statusCode);
+                            (*pool.segments)[segIdx].status = stBuf;
+                        }
+                    }
+                    if ((statusCode == 429 || statusCode >= 500) && attempt < maxRetries && !m_isPaused && !m_isCanceled) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1500 * attempt));
+                        continue;
+                    }
+                    closeConn();
+                    CloseHandle(hFile);
+                    return;
+                }
+
+                wchar_t ctBuf[256] = { 0 };
+                DWORD ctLen = sizeof(ctBuf);
+                if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX, ctBuf, &ctLen, WINHTTP_NO_HEADER_INDEX)) {
+                    std::wstring ct = ctBuf;
+                    std::transform(ct.begin(), ct.end(), ct.begin(), ::towlower);
+                    if (ct.find(L"text/html") != std::wstring::npos && (m_item->totalBytes > 5 * 1024 * 1024 || m_item->fileName.find(L".zip") != std::wstring::npos)) {
+                        std::lock_guard<std::mutex> lock(*pool.segMutex);
+                        if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Address expired";
+                        WinHttpCloseHandle(hRequest);
+                        closeConn();
+                        CloseHandle(hFile);
+                        return;
+                    }
+                }
+
+                if (statusCode == 200) {
+                    uint64_t checkStart = 0;
+                    {
+                        std::lock_guard<std::mutex> lock(*pool.segMutex);
+                        if (segIdx < (int)pool.segments->size()) checkStart = (*pool.segments)[segIdx].startByte;
+                    }
+                    if (checkStart > 0) {
+                        std::lock_guard<std::mutex> lock(*pool.segMutex);
+                        if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Range rejected";
+                        WinHttpCloseHandle(hRequest);
+                        closeConn();
+                        CloseHandle(hFile);
+                        return;
+                    }
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(*pool.segMutex);
+                    if (segIdx < (int)pool.segments->size()) (*pool.segments)[segIdx].status = L"Receiving data...";
+                }
+
+                DWORD bytesRead = 0;
+                auto windowStartTime = std::chrono::steady_clock::now();
+                uint64_t bytesReadInWindow = 0;
+                bool readError = false;
+
+                while (!m_isPaused && !m_isCanceled) {
+                    if (pool.enforceSpeedLimit && m_item && m_item->speedLimitEnabled && m_item->speedLimitKBps > 0) {
+                        uint32_t totalLimitKBps = m_item->speedLimitKBps;
+                        size_t activeSegs = 1;
+                        {
+                            std::lock_guard<std::mutex> lock(*pool.segMutex);
+                            activeSegs = pool.segments->empty() ? 1 : (size_t)m_item->numConnections;
+                            if (activeSegs < 1) activeSegs = 1;
+                        }
+                        uint64_t workerLimitBytes = ((uint64_t)totalLimitKBps * 1024) / activeSegs;
+                        if (workerLimitBytes < 1024) workerLimitBytes = 1024;
+
+                        auto now = std::chrono::steady_clock::now();
+                        auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - windowStartTime).count();
+                        if (elapsedMs < 1000 && bytesReadInWindow >= workerLimitBytes) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1000 - elapsedMs));
+                            windowStartTime = std::chrono::steady_clock::now();
+                            bytesReadInWindow = 0;
+                        } else if (elapsedMs >= 1000) {
+                            windowStartTime = now;
+                            bytesReadInWindow = 0;
+                        }
+                    }
+
+                    if (!WinHttpReadData(hRequest, buffer.data(), (DWORD)buffer.size(), &bytesRead)) {
+                        readError = true;
+                        break;
+                    }
+                    if (bytesRead == 0) {
+                        break;
+                    }
+
+                    uint64_t writeOffset = 0;
+                    DWORD toWrite = bytesRead;
+                    {
+                        std::lock_guard<std::mutex> lock(*pool.segMutex);
+                        if (segIdx >= (int)pool.segments->size()) {
+                            toWrite = 0;
+                        } else {
+                            const auto& seg = (*pool.segments)[segIdx];
+                            writeOffset = seg.startByte + seg.downloadedBytes;
+                            if (seg.endByte >= seg.startByte) {
+                                if (writeOffset > seg.endByte) {
+                                    toWrite = 0;
+                                } else if (writeOffset + toWrite > seg.endByte + 1) {
+                                    toWrite = (DWORD)((seg.endByte + 1) - writeOffset);
+                                }
+                            }
+                        }
+                    }
+
+                    if (toWrite == 0) break;
+
+                    LARGE_INTEGER li;
+                    li.QuadPart = (LONGLONG)writeOffset;
+                    SetFilePointerEx(hFile, li, NULL, FILE_BEGIN);
+                    DWORD bytesWritten = 0;
+                    WriteFile(hFile, buffer.data(), toWrite, &bytesWritten, NULL);
+                    bytesReadInWindow += bytesWritten;
+
+                    bool finishedChunkNow = false;
+                    {
+                        std::lock_guard<std::mutex> lock(*pool.segMutex);
+                        if (segIdx < (int)pool.segments->size()) {
+                            auto& seg = (*pool.segments)[segIdx];
+                            seg.downloadedBytes += bytesWritten;
+                            if (seg.endByte >= seg.startByte && (seg.startByte + seg.downloadedBytes) >= (seg.endByte + 1)) {
+                                seg.status = L"Complete";
+                                finishedChunkNow = true;
+                            }
+                        }
+                    }
+                    if (pool.aggBytes && bytesWritten > 0) {
+                        uint64_t aggTotal = pool.aggBytes->fetch_add(bytesWritten) + bytesWritten;
+                        if (pool.dashTargetSlot == 0) {
+                            m_item->downloadedBytes = aggTotal;
+                            std::lock_guard<std::mutex> itemLock(m_item->connMutex);
+                            if (!m_item->connections.empty()) m_item->connections[0].downloadedBytes = aggTotal;
+                        } else if (pool.dashTargetSlot == 1) {
+                            m_item->audioDownloadedBytes = aggTotal;
+                            std::lock_guard<std::mutex> itemLock(m_item->connMutex);
+                            if (m_item->connections.size() > 1) m_item->connections[1].downloadedBytes = aggTotal;
+                        }
+                    }
+
+                    if (finishedChunkNow) break;
+                }
+
+                WinHttpCloseHandle(hRequest);
+
+                {
+                    std::lock_guard<std::mutex> lock(*pool.segMutex);
+                    if (segIdx < (int)pool.segments->size()) {
+                        const auto& seg = (*pool.segments)[segIdx];
+                        uint64_t targetLen = (seg.endByte >= seg.startByte) ? (seg.endByte - seg.startByte + 1) : 0;
+                        if (targetLen > 0 && seg.downloadedBytes >= targetLen) {
+                            (*pool.segments)[segIdx].status = L"Complete";
+                            chunkCompleted = true;
+                        } else if (m_isPaused) {
+                            (*pool.segments)[segIdx].status = L"Paused";
+                        } else if (m_isCanceled) {
+                            (*pool.segments)[segIdx].status = L"Canceled";
+                        }
+                    }
+                }
+
+                if (chunkCompleted || m_isPaused || m_isCanceled) {
+                    break;
+                }
+
+                closeConn();
+                if (attempt < maxRetries && !m_isPaused && !m_isCanceled) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(800));
+                    continue;
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(*pool.segMutex);
+                    if (segIdx < (int)pool.segments->size()) {
+                        (*pool.segments)[segIdx].status = readError ? L"Connection lost" : L"Incomplete";
+                    }
+                }
+                break;
+            }
+
+            if (chunkCompleted && !m_isPaused && !m_isCanceled) {
+                segIdx = TryStealChunk(pool); // Keep worker busy on the tail of any slow active segment!
+            } else {
+                break;
+            }
+        }
+
+        closeConn();
+        CloseHandle(hFile);
+    }
+
+    bool DownloadStreamAccelerated(const std::wstring& streamUrl, const std::wstring& tempPath,
+                                   uint64_t& outTotalBytes, int connSlotIndex, const std::wstring& label, int maxStreams) {
+        if (IsGoogleVideoUrl(streamUrl) || maxStreams <= 1) {
+            return DownloadSingleStreamDirect(streamUrl, tempPath, outTotalBytes, connSlotIndex, label);
+        }
+
+        // Quick Range/length probe so segmented CDNs (e.g. fbcdn.net) can pull at full multi-connection speed
+        std::wstring fetchUrl = IsGoogleDriveUrl(streamUrl) ? NormalizeGoogleDriveUrl(streamUrl) : streamUrl;
+        std::wstring actualUA = !m_item->userAgent.empty() ? m_item->userAgent
+            : L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
+
+        DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+        DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
+                         SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
+                         SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
+                         SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
+        HINTERNET hSession = WinHttpOpen(actualUA.c_str(),
+            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+        if (!hSession) {
+            return DownloadSingleStreamDirect(streamUrl, tempPath, outTotalBytes, connSlotIndex, label);
+        }
+        ConfigureWinHttpSession(hSession, redirectPolicy);
+
+        std::wstring finalHost, finalPath;
+        INTERNET_PORT finalPort = 80;
+        DWORD finalFlags = 0;
+        uint64_t totalLength = 0;
+        bool supportsRanges = false;
+        bool triedUAFallback = false;
+
+        for (int hop = 0; hop < 10 && !m_isPaused && !m_isCanceled; hop++) {
+            URL_COMPONENTS uc = { 0 };
+            uc.dwStructSize = sizeof(uc);
+            std::vector<wchar_t> hostName(2048, 0), urlPath(32768, 0);
+            uc.lpszHostName = hostName.data();
+            uc.dwHostNameLength = (DWORD)hostName.size();
+            uc.lpszUrlPath = urlPath.data();
+            uc.dwUrlPathLength = (DWORD)urlPath.size();
+            if (!WinHttpCrackUrl(fetchUrl.c_str(), (DWORD)fetchUrl.length(), 0, &uc)) break;
+
+            finalHost.assign(hostName.begin(), hostName.begin() + uc.dwHostNameLength);
+            finalPath.assign(urlPath.begin(), urlPath.begin() + uc.dwUrlPathLength);
+            finalPort = uc.nPort;
+            finalFlags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+
+            HINTERNET hConnect = WinHttpConnect(hSession, finalHost.c_str(), finalPort, 0);
+            if (!hConnect) break;
+            HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", finalPath.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, finalFlags);
+            if (!hRequest) { WinHttpCloseHandle(hConnect); break; }
+            ConfigureWinHttpRequest(hRequest, secFlags, redirectPolicy);
+
+            std::wstring hdrs = BuildRequestHeaders(actualUA, fetchUrl) + L"Range: bytes=0-0\r\n";
+            WinHttpAddRequestHeaders(hRequest, hdrs.c_str(), (DWORD)hdrs.length(), WINHTTP_ADDREQ_FLAG_ADD);
+
+            if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+                !WinHttpReceiveResponse(hRequest, NULL)) {
+                WinHttpCloseHandle(hRequest);
+                WinHttpCloseHandle(hConnect);
+                break;
+            }
+
+            DWORD sc = 0, scSz = sizeof(sc);
+            WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &sc, &scSz, WINHTTP_NO_HEADER_INDEX);
+            if ((sc == 403 || sc == 406) && !triedUAFallback) {
+                triedUAFallback = true;
+                actualUA = L"curl/8.4.0";
+                WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession);
+                hSession = WinHttpOpen(actualUA.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+                if (!hSession) break;
+                ConfigureWinHttpSession(hSession, redirectPolicy);
+                continue;
+            }
+            if (sc == 301 || sc == 302 || sc == 303 || sc == 307 || sc == 308) {
+                std::vector<wchar_t> locHeader(8192, 0);
+                DWORD locSize = (DWORD)(locHeader.size() * sizeof(wchar_t));
+                if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_LOCATION, WINHTTP_HEADER_NAME_BY_INDEX, locHeader.data(), &locSize, WINHTTP_NO_HEADER_INDEX)) {
+                    std::vector<wchar_t> combBuf(8192, 0);
+                    DWORD combLen = (DWORD)combBuf.size();
+                    fetchUrl = SUCCEEDED(UrlCombineW(fetchUrl.c_str(), locHeader.data(), combBuf.data(), &combLen, 0))
+                        ? std::wstring(combBuf.data()) : std::wstring(locHeader.data());
+                    WinHttpCloseHandle(hRequest); WinHttpCloseHandle(hConnect);
+                    continue;
+                }
+            }
+            if (sc == 206) {
+                supportsRanges = true;
+                wchar_t cr[128] = { 0 };
+                DWORD crSz = sizeof(cr);
+                if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_RANGE, WINHTTP_HEADER_NAME_BY_INDEX, cr, &crSz, WINHTTP_NO_HEADER_INDEX)) {
+                    wchar_t* slash = wcschr(cr, L'/');
+                    if (slash) totalLength = _wcstoui64(slash + 1, NULL, 10);
+                }
+            } else if (sc == 200) {
+                wchar_t lenH[64] = { 0 }, arH[64] = { 0 };
+                DWORD lSz = sizeof(lenH), aSz = sizeof(arH);
+                if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_HEADER_NAME_BY_INDEX, lenH, &lSz, WINHTTP_NO_HEADER_INDEX)) {
+                    totalLength = _wcstoui64(lenH, NULL, 10);
+                }
+                if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_ACCEPT_RANGES, WINHTTP_HEADER_NAME_BY_INDEX, arH, &aSz, WINHTTP_NO_HEADER_INDEX) &&
+                    _wcsicmp(arH, L"bytes") == 0) {
+                    supportsRanges = true;
+                }
+            }
+            WinHttpCloseHandle(hRequest);
+            WinHttpCloseHandle(hConnect);
+            break;
+        }
+        if (hSession) WinHttpCloseHandle(hSession);
+
+        if (!supportsRanges || totalLength <= 1024 * 1024 || finalHost.empty() || IsGoogleVideoUrl(fetchUrl)) {
+            return DownloadSingleStreamDirect(fetchUrl, tempPath, outTotalBytes, connSlotIndex, label);
+        }
+
+        outTotalBytes = totalLength;
+        {
+            std::lock_guard<std::mutex> lock(m_item->connMutex);
+            if (connSlotIndex < (int)m_item->connections.size()) {
+                m_item->connections[connSlotIndex].endByte = totalLength - 1;
+                m_item->connections[connSlotIndex].status = L"Receiving data...";
+            }
+        }
+
+        HANDLE hPre = CreateFileW(tempPath.c_str(), GENERIC_WRITE | GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hPre == INVALID_HANDLE_VALUE) {
+            return DownloadSingleStreamDirect(fetchUrl, tempPath, outTotalBytes, connSlotIndex, label);
+        }
+        DWORD dwRet = 0;
+        DeviceIoControl(hPre, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &dwRet, NULL);
+        LARGE_INTEGER li;
+        li.QuadPart = (LONGLONG)totalLength;
+        SetFilePointerEx(hPre, li, NULL, FILE_BEGIN);
+        SetEndOfFile(hPre);
+        CloseHandle(hPre);
+
+        int nSegs = (std::min)(maxStreams, (int)(totalLength / (512 * 1024)));
+        if (nSegs < 2) nSegs = 2;
+
+        std::vector<ConnectionInfo> subSegs;
+        std::mutex subMutex;
+        uint64_t chunkSz = totalLength / (uint64_t)nSegs;
+        for (int i = 0; i < nSegs; i++) {
+            ConnectionInfo ci;
+            ci.id = i + 1;
+            ci.startByte = (uint64_t)i * chunkSz;
+            ci.endByte = (i == nSegs - 1) ? (totalLength - 1) : (((uint64_t)(i + 1) * chunkSz) - 1);
+            ci.status = L"Connecting...";
+            subSegs.push_back(ci);
+        }
+
+        std::atomic<uint64_t> aggBytes(0);
+        SegmentPoolConfig pool;
+        pool.segments = &subSegs;
+        pool.segMutex = &subMutex;
+        pool.aggBytes = &aggBytes;
+        pool.maxAllowedSegments = (std::max)(16, nSegs * 2);
+        pool.dashTargetSlot = connSlotIndex;
+        pool.enforceSpeedLimit = true;
+
+        std::vector<std::thread> workers;
+        for (int i = 0; i < nSegs; i++) {
+            workers.emplace_back(&DownloadTask::RunSegmentedWorker, this, i, finalHost, finalPort, finalPath, finalFlags, tempPath, pool);
+        }
+        for (auto& w : workers) {
+            if (w.joinable()) w.join();
+        }
+
+        uint64_t totalDl = 0;
+        bool allDone = !m_isPaused && !m_isCanceled;
+        for (const auto& s : subSegs) {
+            totalDl += s.downloadedBytes;
+            uint64_t segLen = (s.endByte >= s.startByte) ? (s.endByte - s.startByte + 1) : 0;
+            if (segLen > 0 && s.downloadedBytes < segLen) allDone = false;
+        }
+
+        if (allDone && totalDl >= totalLength) {
+            std::lock_guard<std::mutex> lock(m_item->connMutex);
+            if (connSlotIndex < (int)m_item->connections.size()) {
+                m_item->connections[connSlotIndex].downloadedBytes = totalDl;
+                m_item->connections[connSlotIndex].status = L"Complete";
+            }
+            return true;
+        }
+        if (m_isPaused || m_isCanceled) {
+            return false;
+        }
+
+        // Clean fallback to sequential download if CDN range segments were rejected mid-flight
+        DeleteFileW(tempPath.c_str());
+        if (connSlotIndex == 0) m_item->downloadedBytes = 0;
+        else if (connSlotIndex == 1) m_item->audioDownloadedBytes = 0;
+        return DownloadSingleStreamDirect(fetchUrl, tempPath, outTotalBytes, connSlotIndex, label);
+    }
+
     bool DownloadSingleStreamDirect(const std::wstring& streamUrl, const std::wstring& tempPath, uint64_t& outTotalBytes, int connIndex, const std::wstring& label, uint64_t resumeOffset = 0, bool forceOffset = false) {
         std::wstring fetchUrl = IsGoogleVideoUrl(streamUrl) ? SanitizeGoogleVideoUrl(streamUrl) : streamUrl;
         if (IsGoogleDriveUrl(fetchUrl)) {
@@ -811,10 +1458,7 @@ private:
         if (!hSession) return false;
 
         DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-        SetWinHttpTlsCompat(hSession);
-        WinHttpSetTimeouts(hSession, 15000, 20000, 30000, 30000);
+        ConfigureWinHttpSession(hSession, redirectPolicy);
 
         DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
                          SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
@@ -866,10 +1510,7 @@ private:
                 return false;
             }
 
-            DWORD http2Flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2Flag, sizeof(http2Flag));
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+            ConfigureWinHttpRequest(hRequest, secFlags, redirectPolicy);
 
             std::wstring browserHdrs = L"User-Agent: " + actualUA + L"\r\n"
                 L"Accept: */*\r\n"
@@ -917,9 +1558,7 @@ private:
                 WinHttpCloseHandle(hSession);
                 hSession = WinHttpOpen(actualUA.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
                 if (!hSession) return false;
-                WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-                SetWinHttpTlsCompat(hSession);
-                WinHttpSetTimeouts(hSession, 15000, 20000, 30000, 30000);
+                ConfigureWinHttpSession(hSession, redirectPolicy);
                 continue;
             }
 
@@ -1083,7 +1722,7 @@ private:
             SetEndOfFile(hFile); // Truncate to 0 so stale or over-allocated bytes are removed
         }
 
-        std::vector<char> buffer(256 * 1024); // 256 KB buffer for high speed throughput
+        std::vector<char> buffer(1024 * 1024); // 1 MB buffer for maximum line-rate throughput
         DWORD bytesRead = 0;
         uint64_t currentDownloaded = startByte;
         auto windowStartTime = std::chrono::steady_clock::now();
@@ -1135,8 +1774,11 @@ private:
             } else {
                 m_item->audioDownloadedBytes = currentDownloaded;
             }
-            if (connIndex < (int)m_item->connections.size()) {
-                m_item->connections[connIndex].downloadedBytes = currentDownloaded;
+            {
+                std::lock_guard<std::mutex> lock(m_item->connMutex);
+                if (connIndex < (int)m_item->connections.size()) {
+                    m_item->connections[connIndex].downloadedBytes = currentDownloaded;
+                }
             }
 
             auto nowTime = std::chrono::steady_clock::now();
@@ -1162,8 +1804,11 @@ private:
 
         outTotalBytes = currentDownloaded;
 
-        if (connIndex < (int)m_item->connections.size()) {
-            m_item->connections[connIndex].status = (currentDownloaded > 0) ? L"Complete" : L"Error";
+        {
+            std::lock_guard<std::mutex> lock(m_item->connMutex);
+            if (connIndex < (int)m_item->connections.size()) {
+                m_item->connections[connIndex].status = (currentDownloaded > 0) ? L"Complete" : L"Error";
+            }
         }
         return currentDownloaded > 0;
     }
@@ -1194,13 +1839,16 @@ private:
         std::atomic<bool> vDone(false), aDone(false);
         std::atomic<bool> vSuccess(false), aSuccess(false);
 
+        int videoConns = (m_item->numConnections > 0) ? (std::min)(16, (std::max)(4, m_item->numConnections)) : 8;
+        int audioConns = (std::min)(4, videoConns);
+
         std::thread tVideo([&]() {
-            vSuccess = DownloadSingleStreamDirect(m_item->url, videoTemp, m_item->totalBytes, 0, L"Video");
+            vSuccess = DownloadStreamAccelerated(m_item->url, videoTemp, m_item->totalBytes, 0, L"Video", videoConns);
             vDone = true;
         });
 
         std::thread tAudio([&]() {
-            aSuccess = DownloadSingleStreamDirect(m_item->audioUrl, audioTemp, m_item->audioTotalBytes, 1, L"Audio");
+            aSuccess = DownloadStreamAccelerated(m_item->audioUrl, audioTemp, m_item->audioTotalBytes, 1, L"Audio", audioConns);
             aDone = true;
         });
 
@@ -1505,7 +2153,8 @@ private:
         if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Downloading);
 
         uint64_t dlTotal = 0;
-        bool dlOk = DownloadSingleStreamDirect(streamUrl, tempPath, dlTotal, 0, L"Audio");
+        int audioConns = (m_item->numConnections > 0) ? (std::min)(8, (std::max)(2, m_item->numConnections)) : 8;
+        bool dlOk = DownloadStreamAccelerated(streamUrl, tempPath, dlTotal, 0, L"Audio", audioConns);
 
         if (m_isPaused) {
             m_item->status = DownloadStatus::Paused;
@@ -1684,6 +2333,12 @@ private:
             }
         }
 
+        int ytdlpConns = (m_item->numConnections > 0) ? (std::min)(32, (std::max)(8, m_item->numConnections)) : 16;
+        std::wstring perfArgs = L" -N " + std::to_wstring(ytdlpConns) + L" --buffer-size 256K --retries 10 --fragment-retries 10";
+        if (IsYouTubeWatchUrl(videoUrl) || IsGoogleVideoUrl(videoUrl)) {
+            perfArgs += L" --http-chunk-size 10M";
+        }
+
         std::wstring cmd;
         if (audioMode) {
             std::wstring fmtFilter;
@@ -1699,7 +2354,7 @@ private:
             std::wstring br = m_item->audioBitrate;
             std::wstring qualArg = (br == L"128" || br == L"192" || br == L"256" || br == L"320") ? (br + L"K") : L"0";
 
-            cmd = toolPrefix + L" --newline --no-colors --windows-filenames --no-playlist" + ffmpegArg +
+            cmd = toolPrefix + L" --newline --no-colors --windows-filenames --no-playlist" + ffmpegArg + perfArgs +
                 L" -f \"" + fmtFilter + L"\" -x --audio-format " + ytdlpAudioFmt + L" --audio-quality " + qualArg +
                 L" --embed-metadata" + extraHdrs + L" -o \"" + outTemplate + L"\" \"" + videoUrl + L"\"";
         } else {
@@ -1709,7 +2364,7 @@ private:
             } else {
                 fmtFilter = L"bv*+ba/b";
             }
-            cmd = toolPrefix + L" --newline --no-colors --windows-filenames --no-playlist" + ffmpegArg +
+            cmd = toolPrefix + L" --newline --no-colors --windows-filenames --no-playlist" + ffmpegArg + perfArgs +
                 L" -f \"" + fmtFilter + L"\" -S \"res,vcodec:h264,acodec:m4a\" --merge-output-format mp4" + extraHdrs + L" -o \"" +
                 outTemplate + L"\" \"" + videoUrl + L"\"";
         }
@@ -2050,10 +2705,7 @@ private:
         }
 
         DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-        SetWinHttpTlsCompat(hSession);
-        WinHttpSetTimeouts(hSession, 15000, 20000, 30000, 30000);
+        ConfigureWinHttpSession(hSession, redirectPolicy);
 
         DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
                          SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
@@ -2151,9 +2803,7 @@ private:
                 WinHttpCloseHandle(hSession);
                 hSession = WinHttpOpen(actualUA.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
                 if (!hSession) break;
-                WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-                SetWinHttpTlsCompat(hSession);
-                WinHttpSetTimeouts(hSession, 15000, 20000, 30000, 30000);
+                ConfigureWinHttpSession(hSession, redirectPolicy);
                 continue;
             }
 
@@ -2320,28 +2970,33 @@ private:
         PathCombineW(fullFilePath, m_item->savePath.c_str(), m_item->fileName.c_str());
         SHCreateDirectoryExW(NULL, m_item->savePath.c_str(), NULL);
 
-        // Determine connections count
-        // Google Drive, YouTube, Cloud/ChatGPT, and servers without ranges MUST use 1 reliable sequential stream
+        // Determine connections count to saturate bandwidth cleanly
         int numConns = 1;
-        if (!IsCloudOrProtectedUrl(fetchUrl) && !IsGoogleVideoUrl(fetchUrl) && supportsRanges && totalLength > 1024 * 1024) {
-            numConns = m_item->numConnections > 0 ? m_item->numConnections : 8;
-        } else if (IsCloudOrProtectedUrl(fetchUrl) && supportsRanges && totalLength > 1024 * 1024) {
-            // For cloud/Google Takeout/Drive storage with range support, limit to 2-4 stable parallel connections max
-            // to avoid server-side concurrency drops and IP throttling
-            int userChoice = m_item->numConnections > 0 ? m_item->numConnections : 8;
-            numConns = (userChoice > 4) ? 4 : (userChoice < 2 ? 1 : 2);
+        int userConns = m_item->numConnections > 0 ? m_item->numConnections : 16;
+        if (!IsGoogleVideoUrl(fetchUrl) && supportsRanges && totalLength > 512 * 1024) {
+            if (IsStrictlyRateLimitedCloudUrl(fetchUrl)) {
+                numConns = (std::min)(userConns, 8);
+            } else {
+                numConns = userConns;
+            }
+            int maxBySize = (int)(totalLength / (256 * 1024));
+            if (maxBySize < 1) maxBySize = 1;
+            if (numConns > maxBySize) numConns = maxBySize;
         }
 
         // If single stream is selected, use DownloadSingleStreamDirect directly for 100% rock-solid reliability
         if (numConns <= 1) {
-            m_item->connections.clear();
-            ConnectionInfo conn;
-            conn.id = 1;
-            conn.startByte = 0;
-            conn.endByte = (totalLength > 0) ? (totalLength - 1) : 0;
-            conn.downloadedBytes = 0;
-            conn.status = L"Connecting...";
-            m_item->connections.push_back(conn);
+            {
+                std::lock_guard<std::mutex> lock(m_item->connMutex);
+                m_item->connections.clear();
+                ConnectionInfo conn;
+                conn.id = 1;
+                conn.startByte = 0;
+                conn.endByte = (totalLength > 0) ? (totalLength - 1) : 0;
+                conn.downloadedBytes = 0;
+                conn.status = L"Connecting...";
+                m_item->connections.push_back(conn);
+            }
 
             m_item->status = DownloadStatus::Downloading;
             if (m_callback) m_callback->OnStatusChange(m_item->id, DownloadStatus::Downloading);
@@ -2379,46 +3034,49 @@ private:
             return;
         }
 
-        // Multi-connection accelerated download
-        bool isResuming = (m_item->resumeCapable && !m_item->connections.empty() && m_item->downloadedBytes > 0);
+        // Multi-connection accelerated download with dynamic tail work-stealing
+        auto initConnsSnap = m_item->GetConnectionsSnapshot();
+        bool isResuming = (m_item->resumeCapable && !initConnsSnap.empty() && m_item->downloadedBytes > 0);
         if (isResuming && totalLength > 0) {
-            // Validate that existing connections form a continuous, complete partition of [0, totalLength - 1]
-            bool validPartition = (m_item->connections.front().startByte == 0);
-            for (size_t i = 0; i < m_item->connections.size(); i++) {
-                if (i > 0 && m_item->connections[i].startByte != m_item->connections[i - 1].endByte + 1) {
+            // Validate sorted ranges so dynamically stolen sub-segments form a contiguous partition of [0, totalLength - 1]
+            std::vector<std::pair<uint64_t, uint64_t>> ranges;
+            ranges.reserve(initConnsSnap.size());
+            for (const auto& c : initConnsSnap) {
+                if (c.endByte >= c.startByte) ranges.emplace_back(c.startByte, c.endByte);
+            }
+            std::sort(ranges.begin(), ranges.end());
+            bool validPartition = (!ranges.empty() && ranges.front().first == 0 && ranges.back().second == totalLength - 1);
+            for (size_t i = 1; i < ranges.size() && validPartition; i++) {
+                if (ranges[i].first != ranges[i - 1].second + 1) {
                     validPartition = false;
-                    break;
                 }
             }
-            if (m_item->connections.back().endByte != totalLength - 1) {
-                validPartition = false;
-            }
             if (!validPartition) {
-                // Stale or corrupted split state: reset cleanly so entire file is downloaded completely
                 isResuming = false;
                 m_item->downloadedBytes = 0;
             }
         }
         if (!isResuming) {
-            m_item->connections.clear();
-            uint64_t chunkSize = (numConns > 1 && totalLength > 0) ? (totalLength / numConns) : totalLength;
+            {
+                std::lock_guard<std::mutex> lock(m_item->connMutex);
+                m_item->connections.clear();
+                uint64_t chunkSize = (numConns > 1 && totalLength > 0) ? (totalLength / numConns) : totalLength;
 
-            for (int i = 0; i < numConns; i++) {
-                ConnectionInfo conn;
-                conn.id = i + 1;
-                conn.startByte = i * chunkSize;
-                conn.endByte = (i == numConns - 1 && totalLength > 0) ? (totalLength - 1) : ((i + 1) * chunkSize - 1);
-                conn.downloadedBytes = 0;
-                conn.status = L"Connecting...";
-                m_item->connections.push_back(conn);
+                for (int i = 0; i < numConns; i++) {
+                    ConnectionInfo conn;
+                    conn.id = i + 1;
+                    conn.startByte = (uint64_t)i * chunkSize;
+                    conn.endByte = (i == numConns - 1 && totalLength > 0) ? (totalLength - 1) : (((uint64_t)(i + 1) * chunkSize) - 1);
+                    conn.downloadedBytes = 0;
+                    conn.status = L"Connecting...";
+                    m_item->connections.push_back(conn);
+                }
             }
 
             HANDLE hFile = CreateFileW(fullFilePath, GENERIC_WRITE | GENERIC_READ,
                 FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
 
             if (hFile != INVALID_HANDLE_VALUE) {
-                // Enable Sparse File on NTFS so that preallocating the logical file size
-                // does NOT physically allocate disk sectors or zero-fill on disk!
                 DWORD dwReturned = 0;
                 DeviceIoControl(hFile, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &dwReturned, NULL);
 
@@ -2431,6 +3089,7 @@ private:
                 CloseHandle(hFile);
             }
         } else {
+            std::lock_guard<std::mutex> lock(m_item->connMutex);
             for (auto& conn : m_item->connections) {
                 uint64_t segLen = (conn.endByte >= conn.startByte) ? (conn.endByte - conn.startByte + 1) : 0;
                 if (segLen > 0 && conn.downloadedBytes >= segLen) {
@@ -2449,42 +3108,47 @@ private:
         const int maxOuterRetries = 15;
 
         while (m_isRunning && !m_isPaused && !m_isCanceled) {
-            // Allocate 1 thread slot per connection
+            auto cycleConns = m_item->GetConnectionsSnapshot();
             m_workerThreads.clear();
-            m_workerThreads.resize(m_item->connections.size());
+            m_workerThreads.resize(cycleConns.size());
 
             // Spawn connection worker threads ONLY for incomplete chunks!
-            for (int i = 0; i < (int)m_item->connections.size(); i++) {
-                uint64_t segLen = (m_item->connections[i].endByte >= m_item->connections[i].startByte) ?
-                    (m_item->connections[i].endByte - m_item->connections[i].startByte + 1) : 0;
-                if (segLen > 0 && m_item->connections[i].downloadedBytes >= segLen) {
-                    m_item->connections[i].status = L"Complete";
-                    continue; // Chunk is already 100% finished, skip!
+            for (int i = 0; i < (int)cycleConns.size(); i++) {
+                uint64_t segLen = (cycleConns[i].endByte >= cycleConns[i].startByte) ?
+                    (cycleConns[i].endByte - cycleConns[i].startByte + 1) : 0;
+                if (segLen > 0 && cycleConns[i].downloadedBytes >= segLen) {
+                    std::lock_guard<std::mutex> lock(m_item->connMutex);
+                    if (i < (int)m_item->connections.size()) m_item->connections[i].status = L"Complete";
+                    continue;
                 }
-                m_item->connections[i].status = L"Connecting...";
+                {
+                    std::lock_guard<std::mutex> lock(m_item->connMutex);
+                    if (i < (int)m_item->connections.size()) m_item->connections[i].status = L"Connecting...";
+                }
                 m_workerThreads[i] = std::thread(&DownloadTask::WorkerThread, this, i, finalHost, finalPort, finalPath, finalFlags, fullFilePath);
             }
 
             // Speed & progress monitor loop
             auto lastTime = std::chrono::steady_clock::now();
-            uint64_t lastDownloaded = 0;
+            uint64_t lastDownloaded = m_item->downloadedBytes;
 
             while (m_isRunning && !m_isPaused && !m_isCanceled) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
+                auto snapConns = m_item->GetConnectionsSnapshot();
                 uint64_t currentDownloaded = 0;
                 bool allComplete = true;
                 bool anyWorkerRunning = false;
 
-                for (size_t i = 0; i < m_item->connections.size(); i++) {
-                    currentDownloaded += m_item->connections[i].downloadedBytes;
-                    uint64_t segLen = (m_item->connections[i].endByte >= m_item->connections[i].startByte) ?
-                        (m_item->connections[i].endByte - m_item->connections[i].startByte + 1) : 0;
+                for (size_t i = 0; i < snapConns.size(); i++) {
+                    currentDownloaded += snapConns[i].downloadedBytes;
+                    uint64_t segLen = (snapConns[i].endByte >= snapConns[i].startByte) ?
+                        (snapConns[i].endByte - snapConns[i].startByte + 1) : 0;
 
-                    bool isChunkDone = (segLen > 0 && m_item->connections[i].downloadedBytes >= segLen) || (m_item->connections[i].status == L"Complete");
+                    bool isChunkDone = (segLen > 0 && snapConns[i].downloadedBytes >= segLen) || (snapConns[i].status == L"Complete");
                     if (!isChunkDone) {
                         allComplete = false;
-                        const std::wstring& st = m_item->connections[i].status;
+                        const std::wstring& st = snapConns[i].status;
                         if (st == L"Connecting..." || st == L"Send GET..." || st == L"Receiving data..." ||
                             st.find(L"Retrying") != std::wstring::npos || st.find(L"Reconnecting") != std::wstring::npos) {
                             anyWorkerRunning = true;
@@ -2498,7 +3162,7 @@ private:
                 double elapsed = std::chrono::duration<double>(now - lastTime).count();
                 if (elapsed >= 0.5) {
                     double speed = (currentDownloaded >= lastDownloaded) ? ((double)(currentDownloaded - lastDownloaded) / elapsed) : 0.0;
-                    m_item->speedBytesPerSec = (m_item->speedBytesPerSec * 0.7) + (speed * 0.3); // Smoothed
+                    m_item->speedBytesPerSec = (m_item->speedBytesPerSec * 0.7) + (speed * 0.3);
                     if (m_item->speedBytesPerSec > 1.0 && m_item->totalBytes > currentDownloaded) {
                         m_item->timeLeftSec = (double)(m_item->totalBytes - currentDownloaded) / m_item->speedBytesPerSec;
                     } else {
@@ -2510,7 +3174,6 @@ private:
 
                 if (m_callback) m_callback->OnProgress(m_item->id);
 
-                // If all chunks completed and full file received, break
                 if (allComplete && (totalLength == 0 || currentDownloaded >= totalLength)) {
                     if (m_item->totalBytes == 0 && currentDownloaded > 0) {
                         m_item->totalBytes = currentDownloaded;
@@ -2523,15 +3186,16 @@ private:
                 }
             }
 
-            // Wait for workers to finish current cycle
             for (auto& t : m_workerThreads) {
                 if (t.joinable()) t.join();
             }
 
-            // Check completion status
+            auto postConns = m_item->GetConnectionsSnapshot();
             bool allSegmentsComplete = true;
             bool addressExpired = false;
-            for (const auto& conn : m_item->connections) {
+            uint64_t postDownloaded = 0;
+            for (const auto& conn : postConns) {
+                postDownloaded += conn.downloadedBytes;
                 uint64_t segLen = (conn.endByte >= conn.startByte) ? (conn.endByte - conn.startByte + 1) : 0;
                 if (segLen > 0 && conn.downloadedBytes < segLen) {
                     allSegmentsComplete = false;
@@ -2540,9 +3204,10 @@ private:
                     addressExpired = true;
                 }
             }
+            m_item->downloadedBytes = postDownloaded;
 
             if (allSegmentsComplete && (totalLength == 0 || m_item->downloadedBytes >= totalLength)) {
-                break; // 100% finished!
+                break;
             }
 
             if (m_isPaused || m_isCanceled) {
@@ -2554,14 +3219,16 @@ private:
                 break;
             }
 
-            // Auto-recovery countdown: automatically reconnects on transient network drops
             if (outerRetries < maxOuterRetries && !m_isPaused && !m_isCanceled) {
                 outerRetries++;
                 for (int sec = 3; sec > 0 && !m_isPaused && !m_isCanceled; sec--) {
-                    for (auto& c : m_item->connections) {
-                        uint64_t segLen = (c.endByte >= c.startByte) ? (c.endByte - c.startByte + 1) : 0;
-                        if (segLen > 0 && c.downloadedBytes < segLen) {
-                            c.status = L"Reconnecting in " + std::to_wstring(sec) + L"s (Attempt " + std::to_wstring(outerRetries) + L"/" + std::to_wstring(maxOuterRetries) + L")...";
+                    {
+                        std::lock_guard<std::mutex> lock(m_item->connMutex);
+                        for (auto& c : m_item->connections) {
+                            uint64_t segLen = (c.endByte >= c.startByte) ? (c.endByte - c.startByte + 1) : 0;
+                            if (segLen > 0 && c.downloadedBytes < segLen) {
+                                c.status = L"Reconnecting in " + std::to_wstring(sec) + L"s (Attempt " + std::to_wstring(outerRetries) + L"/" + std::to_wstring(maxOuterRetries) + L")...";
+                            }
                         }
                     }
                     if (m_callback) m_callback->OnProgress(m_item->id);
@@ -2575,9 +3242,10 @@ private:
         }
 
         // Final tally
+        auto finalConns = m_item->GetConnectionsSnapshot();
         uint64_t finalDownloaded = 0;
         bool allSegmentsComplete = true;
-        for (const auto& conn : m_item->connections) {
+        for (const auto& conn : finalConns) {
             finalDownloaded += conn.downloadedBytes;
             uint64_t segLen = (conn.endByte >= conn.startByte) ? (conn.endByte - conn.startByte + 1) : 0;
             if (segLen > 0 && conn.downloadedBytes < segLen) {
@@ -2617,289 +3285,14 @@ private:
     }
 
     void WorkerThread(int connIndex, const std::wstring host, INTERNET_PORT port, const std::wstring path, DWORD flags, const std::wstring filePath) {
-        if (!m_item || connIndex >= (int)m_item->connections.size()) return;
-
-        ConnectionInfo& conn = m_item->connections[connIndex];
-
-        // If chunk is already finished, do nothing!
-        uint64_t segLen = (conn.endByte >= conn.startByte) ? (conn.endByte - conn.startByte + 1) : 0;
-        if (segLen > 0 && conn.downloadedBytes >= segLen) {
-            conn.status = L"Complete";
-            return;
-        }
-
-        std::wstring actualUA = !m_item->userAgent.empty() ? m_item->userAgent : L"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/155.0.0.0 Safari/537.36";
-        bool triedUAFallback = false;
-
-        int maxRetries = 10;
-        for (int attempt = 1; attempt <= maxRetries && !m_isPaused && !m_isCanceled; attempt++) {
-            conn.status = (attempt == 1) ? L"Connecting..." : (L"Reconnecting attempt " + std::to_wstring(attempt) + L"/10...");
-            if (m_callback) m_callback->OnProgress(m_item->id);
-
-            HINTERNET hSession = WinHttpOpen(actualUA.c_str(),
-                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
-            if (!hSession) {
-                conn.status = L"Error";
-                return;
-            }
-
-            DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_ALWAYS;
-            WinHttpSetOption(hSession, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-            SetWinHttpTlsCompat(hSession);
-            WinHttpSetTimeouts(hSession, 15000, 20000, 30000, 30000);
-
-            HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), port, 0);
-            if (!hConnect) {
-                WinHttpCloseHandle(hSession);
-                if (attempt < maxRetries && !m_isPaused && !m_isCanceled) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1000 * (attempt > 3 ? 3 : attempt)));
-                    continue;
-                }
-                conn.status = L"Connect failed";
-                return;
-            }
-
-            HINTERNET hRequest = WinHttpOpenRequest(hConnect, L"GET", path.c_str(), NULL, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, flags);
-            if (!hRequest) {
-                WinHttpCloseHandle(hConnect);
-                WinHttpCloseHandle(hSession);
-                if (attempt < maxRetries && !m_isPaused && !m_isCanceled) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1000 * (attempt > 3 ? 3 : attempt)));
-                    continue;
-                }
-                conn.status = L"Request failed";
-                return;
-            }
-
-            DWORD http2Flag = WINHTTP_PROTOCOL_FLAG_HTTP2;
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &http2Flag, sizeof(http2Flag));
-
-            DWORD secFlags = SECURITY_FLAG_IGNORE_UNKNOWN_CA |
-                             SECURITY_FLAG_IGNORE_CERT_DATE_INVALID |
-                             SECURITY_FLAG_IGNORE_CERT_CN_INVALID |
-                             SECURITY_FLAG_IGNORE_CERT_WRONG_USAGE;
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_SECURITY_FLAGS, &secFlags, sizeof(secFlags));
-            WinHttpSetOption(hRequest, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
-
-            // Browser headers
-            std::wstring browserHdrs = L"User-Agent: " + actualUA + L"\r\n"
-                L"Accept: */*\r\n"
-                L"Accept-Language: en-US,en;q=0.9\r\n";
-            if (!m_item->referer.empty()) {
-                browserHdrs += L"Referer: " + m_item->referer + L"\r\n";
-            } else if (m_item->url.find(L"googlevideo.com") != std::wstring::npos) {
-                browserHdrs += L"Referer: https://www.youtube.com/\r\n";
-            }
-            if (m_item->url.find(L"googlevideo.com") != std::wstring::npos) {
-                browserHdrs += L"Origin: https://www.youtube.com\r\n"
-                               L"Sec-Fetch-Dest: video\r\n"
-                               L"Sec-Fetch-Mode: cors\r\n"
-                               L"Sec-Fetch-Site: cross-site\r\n";
-            }
-            if (!m_item->cookies.empty()) {
-                browserHdrs += L"Cookie: " + m_item->cookies + L"\r\n";
-            }
-            WinHttpAddRequestHeaders(hRequest, browserHdrs.c_str(), (DWORD)browserHdrs.length(), WINHTTP_ADDREQ_FLAG_ADD);
-
-            // Add Range header for this connection's chunk
-            uint64_t currentStart = conn.startByte + conn.downloadedBytes;
-            if (conn.endByte >= currentStart) {
-                wchar_t rangeHdr[128];
-                swprintf_s(rangeHdr, L"Range: bytes=%llu-%llu\r\n", currentStart, conn.endByte);
-                WinHttpAddRequestHeaders(hRequest, rangeHdr, (DWORD)wcslen(rangeHdr), WINHTTP_ADDREQ_FLAG_ADD);
-            } else if (conn.endByte > 0) {
-                // Chunk is already completed
-                conn.status = L"Complete";
-                WinHttpCloseHandle(hRequest);
-                WinHttpCloseHandle(hConnect);
-                WinHttpCloseHandle(hSession);
-                return;
-            }
-
-            conn.status = L"Send GET...";
-            if (!WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
-                !WinHttpReceiveResponse(hRequest, NULL)) {
-                WinHttpCloseHandle(hRequest);
-                WinHttpCloseHandle(hConnect);
-                WinHttpCloseHandle(hSession);
-                if (attempt < maxRetries && !m_isPaused && !m_isCanceled) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1000 * (attempt > 3 ? 3 : attempt)));
-                    continue;
-                }
-                conn.status = L"Request failed";
-                return;
-            }
-
-            DWORD statusCode = 0;
-            DWORD scSize = sizeof(statusCode);
-            WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &statusCode, &scSize, WINHTTP_NO_HEADER_INDEX);
-
-            if ((statusCode == 403 || statusCode == 406) && !triedUAFallback) {
-                triedUAFallback = true;
-                actualUA = L"curl/8.4.0";
-                WinHttpCloseHandle(hRequest);
-                WinHttpCloseHandle(hConnect);
-                WinHttpCloseHandle(hSession);
-                continue;
-            }
-
-            if (statusCode == 401 || statusCode == 403) {
-                conn.status = L"Address expired";
-                WinHttpCloseHandle(hRequest);
-                WinHttpCloseHandle(hConnect);
-                WinHttpCloseHandle(hSession);
-                return;
-            }
-
-            if (statusCode != 200 && statusCode != 206) {
-                wchar_t stBuf[64];
-                swprintf_s(stBuf, L"HTTP %u", statusCode);
-                conn.status = stBuf;
-                WinHttpCloseHandle(hRequest);
-                WinHttpCloseHandle(hConnect);
-                WinHttpCloseHandle(hSession);
-                // If it's 429 (rate-limit) or 5xx server error, retry with backoff; if 4xx, don't loop endlessly
-                if ((statusCode == 429 || statusCode >= 500) && attempt < maxRetries && !m_isPaused && !m_isCanceled) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1500 * attempt));
-                    continue;
-                }
-                return;
-            }
-
-            // Check Content-Type for HTML signin/error pages
-            wchar_t ctBuf[256] = { 0 };
-            DWORD ctLen = sizeof(ctBuf);
-            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_TYPE, WINHTTP_HEADER_NAME_BY_INDEX, ctBuf, &ctLen, WINHTTP_NO_HEADER_INDEX)) {
-                std::wstring ct = ctBuf;
-                std::transform(ct.begin(), ct.end(), ct.begin(), ::towlower);
-                if (ct.find(L"text/html") != std::wstring::npos && (m_item->totalBytes > 5 * 1024 * 1024 || m_item->fileName.find(L".zip") != std::wstring::npos)) {
-                    conn.status = L"Address expired";
-                    WinHttpCloseHandle(hRequest);
-                    WinHttpCloseHandle(hConnect);
-                    WinHttpCloseHandle(hSession);
-                    return;
-                }
-            }
-
-            if (statusCode == 200 && conn.startByte > 0) {
-                // Server rejected/ignored Range header for multi-stream chunk (returned 200 from byte 0).
-                // Do not write byte 0 at this chunk's non-zero offset!
-                conn.status = L"Range rejected";
-                WinHttpCloseHandle(hRequest);
-                WinHttpCloseHandle(hConnect);
-                WinHttpCloseHandle(hSession);
-                return;
-            }
-
-            HANDLE hFile = CreateFileW(filePath.c_str(), GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-
-            if (hFile == INVALID_HANDLE_VALUE) {
-                conn.status = L"File open failed";
-                WinHttpCloseHandle(hRequest);
-                WinHttpCloseHandle(hConnect);
-                WinHttpCloseHandle(hSession);
-                return;
-            }
-
-            DWORD dwRet = 0;
-            DeviceIoControl(hFile, FSCTL_SET_SPARSE, NULL, 0, NULL, 0, &dwRet, NULL);
-
-            conn.status = L"Receiving data...";
-
-            std::vector<char> buffer(256 * 1024);
-            DWORD bytesRead = 0;
-            auto windowStartTime = std::chrono::steady_clock::now();
-            uint64_t bytesReadInWindow = 0;
-            bool readError = false;
-
-            while (!m_isPaused && !m_isCanceled) {
-                // Throttling
-                if (m_item && m_item->speedLimitEnabled && m_item->speedLimitKBps > 0) {
-                    uint32_t totalLimitKBps = m_item->speedLimitKBps;
-                    size_t numWorkers = m_item->connections.empty() ? 1 : m_item->connections.size();
-                    uint64_t workerLimitBytes = ((uint64_t)totalLimitKBps * 1024) / numWorkers;
-                    if (workerLimitBytes < 1024) workerLimitBytes = 1024;
-
-                    auto now = std::chrono::steady_clock::now();
-                    auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(now - windowStartTime).count();
-
-                    if (elapsedMs < 1000 && bytesReadInWindow >= workerLimitBytes) {
-                        std::this_thread::sleep_for(std::chrono::milliseconds(1000 - elapsedMs));
-                        windowStartTime = std::chrono::steady_clock::now();
-                        bytesReadInWindow = 0;
-                    } else if (elapsedMs >= 1000) {
-                        windowStartTime = now;
-                        bytesReadInWindow = 0;
-                    }
-                }
-
-                if (!WinHttpReadData(hRequest, buffer.data(), (DWORD)buffer.size(), &bytesRead)) {
-                    readError = true;
-                    break;
-                }
-                if (bytesRead == 0) {
-                    break; // Complete or server closed
-                }
-
-                bytesReadInWindow += bytesRead;
-
-                uint64_t currentPos = conn.startByte + conn.downloadedBytes;
-                if (conn.endByte >= conn.startByte) {
-                    if (currentPos > conn.endByte) {
-                        break;
-                    }
-                    if (currentPos + bytesRead > conn.endByte + 1) {
-                        bytesRead = (DWORD)((conn.endByte + 1) - currentPos);
-                    }
-                }
-
-                if (bytesRead > 0) {
-                    LARGE_INTEGER li;
-                    li.QuadPart = currentPos;
-                    SetFilePointerEx(hFile, li, NULL, FILE_BEGIN);
-
-                    DWORD bytesWritten = 0;
-                    WriteFile(hFile, buffer.data(), bytesRead, &bytesWritten, NULL);
-
-                    conn.downloadedBytes += bytesRead;
-                }
-
-                if (conn.endByte >= conn.startByte && (conn.startByte + conn.downloadedBytes) >= (conn.endByte + 1)) {
-                    break;
-                }
-            }
-
-            CloseHandle(hFile);
-            WinHttpCloseHandle(hRequest);
-            WinHttpCloseHandle(hConnect);
-            WinHttpCloseHandle(hSession);
-
-            uint64_t targetLen = (conn.endByte >= conn.startByte) ? (conn.endByte - conn.startByte + 1) : 0;
-            if (targetLen > 0 && conn.downloadedBytes >= targetLen) {
-                conn.status = L"Complete";
-                return;
-            }
-
-            if (m_isPaused) {
-                conn.status = L"Paused";
-                return;
-            }
-            if (m_isCanceled) {
-                conn.status = L"Canceled";
-                return;
-            }
-
-            // If connection closed prematurely without error, retry
-            if (attempt < maxRetries && !m_isPaused && !m_isCanceled) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1000));
-                continue;
-            }
-
-            conn.status = readError ? L"Connection lost" : L"Incomplete";
-            return;
-        }
+        if (!m_item) return;
+        SegmentPoolConfig pool;
+        pool.segments = &m_item->connections;
+        pool.segMutex = &m_item->connMutex;
+        pool.maxAllowedSegments = (std::max)(32, (m_item->numConnections > 0 ? m_item->numConnections : 16) * 3);
+        pool.dashTargetSlot = -1;
+        pool.enforceSpeedLimit = true;
+        RunSegmentedWorker(connIndex, host, port, path, flags, filePath, pool);
     }
 };
 
@@ -3195,9 +3588,10 @@ void DownloadEngine::SaveDownloads() {
         }
 
         std::wstring connStr;
-        for (size_t c = 0; c < item->connections.size(); c++) {
+        auto conns = item->GetConnectionsSnapshot();
+        for (size_t c = 0; c < conns.size(); c++) {
             if (c > 0) connStr += L";";
-            const auto& ci = item->connections[c];
+            const auto& ci = conns[c];
             connStr += std::to_wstring(ci.id) + L"," +
                        std::to_wstring(ci.startByte) + L"," +
                        std::to_wstring(ci.endByte) + L"," +

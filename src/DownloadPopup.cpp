@@ -405,11 +405,12 @@ void DownloadPopup::UpdateData() {
         SetWindowTextW(m_hBtnCancel, L"Cancel");
     }
 
-    // 11. Segment Bar
-    SegmentBar_SetData(m_hSegmentBar, m_item->connections, m_item->totalBytes);
+    // 11. Segment Bar (thread-safe snapshot while dynamic work-stealing runs)
+    auto conns = m_item->GetConnectionsSnapshot();
+    SegmentBar_SetData(m_hSegmentBar, conns, m_item->totalBytes);
 
     // 12. Connection Table
-    for (size_t i = 0; i < m_item->connections.size(); i++) {
+    for (size_t i = 0; i < conns.size(); i++) {
         if ((int)i >= ListView_GetItemCount(m_hConnList)) {
             LVITEM lvi = { 0 };
             lvi.mask = LVIF_TEXT;
@@ -419,13 +420,13 @@ void DownloadPopup::UpdateData() {
             lvi.pszText = numStr;
             ListView_InsertItem(m_hConnList, &lvi);
         }
-        const auto& conn = m_item->connections[i];
+        const auto& conn = conns[i];
         std::wstring dlKb = FormatFileSize(conn.downloadedBytes);
         ListView_SetItemText(m_hConnList, (int)i, 1, (LPWSTR)dlKb.c_str());
         ListView_SetItemText(m_hConnList, (int)i, 2, (LPWSTR)conn.status.c_str());
     }
 
-    while (ListView_GetItemCount(m_hConnList) > (int)m_item->connections.size()) {
+    while (ListView_GetItemCount(m_hConnList) > (int)conns.size()) {
         ListView_DeleteItem(m_hConnList, ListView_GetItemCount(m_hConnList) - 1);
     }
 }

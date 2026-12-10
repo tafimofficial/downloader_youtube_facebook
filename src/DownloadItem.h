@@ -68,8 +68,14 @@ struct DownloadItem {
     std::wstring dateAdded;
     std::wstring lastTryDate;
     
-    int numConnections = 8;
+    int numConnections = 16;
     std::vector<ConnectionInfo> connections;
+    mutable std::mutex connMutex;
+
+    std::vector<ConnectionInfo> GetConnectionsSnapshot() const {
+        std::lock_guard<std::mutex> lock(connMutex);
+        return connections;
+    }
     
     // Speed Limiter
     bool speedLimitEnabled = false;

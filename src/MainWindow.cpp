@@ -1264,7 +1264,7 @@ void MainWindow::ShowOptionsDialog() {
                     }
                 }
                 int curSel = hCmbConn ? (int)SendMessage(hCmbConn, CB_GETCURSEL, 0, 0) : -1;
-                int conns = 8;
+                int conns = 16;
                 if (curSel >= 0 && curSel < 7) conns = _wtoi(connOpts[curSel]);
                 if (m_engine) m_engine->SetDefaultNumConnections(conns);
 
@@ -1332,8 +1332,8 @@ void MainWindow::ShowOptionsDialog() {
 
     hCmbConn = CreateWindowExW(0, WC_COMBOBOX, L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 245, 89, 70, 160, hDlg, (HMENU)1003, m_hInstance, NULL);
     SendMessage(hCmbConn, WM_SETFONT, (WPARAM)m_hFont, TRUE);
-    int curConns = m_engine ? m_engine->GetDefaultNumConnections() : 8;
-    int selIdx = 3; // default 8
+    int curConns = m_engine ? m_engine->GetDefaultNumConnections() : 16;
+    int selIdx = 4; // default 16
     for (int i = 0; i < 7; i++) {
         SendMessageW(hCmbConn, CB_ADDSTRING, 0, (LPARAM)connOpts[i]);
         if (_wtoi(connOpts[i]) == curConns) selIdx = i;
